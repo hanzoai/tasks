@@ -1441,6 +1441,9 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 			return fault(400, err.Error())
 		}
 		a, err := en.StartActivity(ns, req.ActivityId, req.RunId, req.ActivityType, req.TaskQueue, req.Input, req.RetryPolicy, req.ScheduleToCloseTimeout, req.ScheduleToStartTimeout, req.StartToCloseTimeout, req.HeartbeatTimeout, req.Identity, req.RequestId)
+		if errors.Is(err, ErrActivityExists) {
+			return fault(409, err.Error())
+		}
 		if err != nil {
 			return fault(400, err.Error())
 		}
@@ -1493,6 +1496,21 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 		_ = rq.decode(&req)
 		err := en.FailActivity(ns, sub[0], sub[1], req.Cause, req.Identity)
 		return activityResult(en, ns, sub[0], sub[1], err)
+	case len(sub) == 3 && sub[2] == "release" && rq.method == http.MethodPost:
+		var req struct {
+			Identity string `json:"identity"`
+		}
+		if err := rq.decode(&req); err != nil || req.Identity == "" {
+			return fault(400, "release needs the claimant's identity")
+		}
+		a, err := en.ReleaseActivity(ns, sub[0], sub[1], req.Identity)
+		if errors.Is(err, ErrNotClaimant) {
+			return fault(409, err.Error())
+		}
+		if err != nil {
+			return activityResult(en, ns, sub[0], sub[1], err)
+		}
+		return data(nil, a)
 	case len(sub) == 3 && sub[2] == "heartbeat" && rq.method == http.MethodPost:
 		var req struct {
 			Details any `json:"details"`

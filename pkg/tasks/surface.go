@@ -210,6 +210,7 @@ var contents = []row{
 	{post, "activities/:id/:run/complete"},
 	{post, "activities/:id/:run/fail"},
 	{post, "activities/:id/:run/heartbeat"},
+	{post, "activities/:id/:run/release"},
 	{get, "activities/:id/:run/history"},
 }
 

@@ -3,6 +3,7 @@
 package tasks
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -27,9 +28,38 @@ type activityIdempotency struct {
 	RunId string `json:"runId"`
 }
 
+// ErrActivityExists is a start naming an activity that is already work: queued, or
+// claimed by a worker. It is never replaced, so two starts of one id — a retry
+// racing its original, two coordinators — cannot reset a job a worker holds.
+var ErrActivityExists = errors.New("activity already exists")
+
+// ErrNotClaimant is a release by anyone but the worker holding the claim, or of an
+// activity no worker holds.
+var ErrNotClaimant = errors.New("activity is not claimed by this identity")
+
+// lockActivity serializes every state change of one activity — start, claim,
+// heartbeat, release, the reaper and the terminal verbs — so each is a
+// compare-and-swap on the record it read, never a write over one that moved.
+func (e *engine) lockActivity(ns, activityID, runID string) func() {
+	return e.runMu.lock(e.principal.String() + "|act|" + ns + "|" + activityID + "|" + runID)
+}
+
+// work reports whether a is a job someone is waiting on or holding: queued, or
+// started under a claim's lease. A presence record a worker heartbeats is started
+// with no lease; it is not work, and its owner rewrites it to re-register.
+func work(a *StandaloneActivity) bool {
+	return a.Status == activityStateScheduled || (a.Status == activityStateStarted && a.LeaseExpiry != "")
+}
+
 // StartActivity persists a standalone activity in SCHEDULED state and
 // appends ACTIVITY_TASK_SCHEDULED to its history. Idempotent on
 // requestID: a second call returns the prior activity unchanged.
+//
+// It CREATES; it never replaces work. An activity already at (ns, id, run) that is
+// queued or claimed answers ErrActivityExists, checked and written under the
+// activity's lock. One that ended, or a presence record (started by heartbeat,
+// never claimed), is replaced — that is how a finished id is reused and how a
+// worker re-registers.
 func (e *engine) StartActivity(ns, activityID, runID string, typ TypeRef, taskQueue string, input any, retry *RetryPolicy, scheduleToClose, scheduleToStart, startToClose, heartbeat string, identity, requestID string) (*StandaloneActivity, error) {
 	if _, ok, _ := e.DescribeNamespace(ns); !ok {
 		return nil, fmt.Errorf("namespace %q not registered", ns)
@@ -53,6 +83,13 @@ func (e *engine) StartActivity(ns, activityID, runID string, typ TypeRef, taskQu
 	}
 	if taskQueue == "" {
 		taskQueue = "default"
+	}
+	unlock := e.lockActivity(ns, activityID, runID)
+	defer unlock()
+	if prev, ok, err := e.DescribeActivity(ns, activityID, runID); err != nil {
+		return nil, err
+	} else if ok && work(prev) {
+		return nil, fmt.Errorf("%w: %s/%s is %s", ErrActivityExists, activityID, runID, prev.Status)
 	}
 	maxAttempts := 0
 	if retry != nil {
@@ -143,34 +180,90 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 		return rows[i].StartTime < rows[j].StartTime
 	})
 	for i := range rows {
-		a := rows[i]
-		if a.Status != activityStateScheduled {
+		if rows[i].Status != activityStateScheduled {
 			continue
 		}
-		if taskQueue != "" && a.TaskQueue != taskQueue {
+		if taskQueue != "" && rows[i].TaskQueue != taskQueue {
 			continue
 		}
-		wf, run := a.Execution.WorkflowId, a.Execution.RunId
-		now := time.Now().UTC()
-		a.Status = activityStateStarted
-		a.Identity = identity
-		a.LastHeartbeatTime = now.Format(time.RFC3339)
-		a.LeaseExpiry = now.Add(activityLeaseTTL(&a, lease)).Format(time.RFC3339)
-		if err := e.store.put(actKey(ns, wf, run), a); err != nil {
-			return nil, false, err
+		out, ok, err := e.claimOne(ns, rows[i].Execution.WorkflowId, rows[i].Execution.RunId, identity, lease)
+		if err != nil || ok {
+			return out, ok, err
 		}
-		if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_STARTED", map[string]any{
-			"identity":    identity,
-			"attempt":     a.Attempt,
-			"leaseExpiry": a.LeaseExpiry,
-		}); err != nil {
-			return nil, false, err
-		}
-		out, _, _ := e.DescribeActivity(ns, wf, run)
-		e.emit(Event{Kind: "activity.started", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
-		return out, true, nil
 	}
 	return nil, false, nil
+}
+
+// claimOne claims one activity if it is still scheduled once its lock is held: the
+// list it was picked from is a snapshot, and a cancel can land after it.
+func (e *engine) claimOne(ns, wf, run, identity string, lease time.Duration) (*StandaloneActivity, bool, error) {
+	unlock := e.lockActivity(ns, wf, run)
+	defer unlock()
+	a, ok, err := e.DescribeActivity(ns, wf, run)
+	if err != nil || !ok || a.Status != activityStateScheduled {
+		return nil, false, err
+	}
+	now := time.Now().UTC()
+	a.Status = activityStateStarted
+	a.Identity = identity
+	a.LastHeartbeatTime = now.Format(time.RFC3339)
+	a.LeaseExpiry = now.Add(activityLeaseTTL(a, lease)).Format(time.RFC3339)
+	if err := e.store.put(actKey(ns, wf, run), *a); err != nil {
+		return nil, false, err
+	}
+	if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_STARTED", map[string]any{
+		"identity":    identity,
+		"attempt":     a.Attempt,
+		"leaseExpiry": a.LeaseExpiry,
+	}); err != nil {
+		return nil, false, err
+	}
+	out, _, _ := e.DescribeActivity(ns, wf, run)
+	e.emit(Event{Kind: "activity.started", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
+	return out, true, nil
+}
+
+// ReleaseActivity hands a claimed activity back to its queue: a compare-and-swap
+// from STARTED-and-claimed-by-identity to SCHEDULED, under the activity's lock. The
+// attempt count, maximumAttempts, retry policy, input and every timeout stay as
+// they are — a hand-back is not a failed attempt — and the claimant and lease are
+// cleared so any worker on the queue can claim it next. An activity that ended, is
+// not claimed, or is claimed by another identity answers ErrNotClaimant (or the
+// terminal error), and is left exactly as it was.
+func (e *engine) ReleaseActivity(ns, activityID, runID, identity string) (*StandaloneActivity, error) {
+	if identity == "" {
+		return nil, fmt.Errorf("identity required")
+	}
+	unlock := e.lockActivity(ns, activityID, runID)
+	defer unlock()
+	a, ok, err := e.DescribeActivity(ns, activityID, runID)
+	if !ok {
+		return nil, fmt.Errorf("activity not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if isActivityTerminal(a.Status) {
+		return nil, fmt.Errorf("activity terminal: status=%s", a.Status)
+	}
+	if a.Status != activityStateStarted || a.LeaseExpiry == "" || a.Identity != identity {
+		return nil, fmt.Errorf("%w: %s holds it (status %s)", ErrNotClaimant, a.Identity, a.Status)
+	}
+	a.Status = activityStateScheduled
+	a.Identity = ""
+	a.LeaseExpiry = ""
+	if err := e.store.put(actKey(ns, activityID, runID), *a); err != nil {
+		return nil, err
+	}
+	if _, err := e.appendActivityHistory(ns, activityID, runID, "ACTIVITY_TASK_RELEASED", map[string]any{
+		"identity": identity,
+		"attempt":  a.Attempt,
+	}); err != nil {
+		return nil, err
+	}
+	out, _, _ := e.DescribeActivity(ns, activityID, runID)
+	e.emit(Event{Kind: "activity.released", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: out})
+	return out, nil
 }
 
 // reapExpiredLeases returns each STARTED activity in ns whose lease elapsed
@@ -186,35 +279,50 @@ func (e *engine) reapExpiredLeases(ns string) error {
 	}
 	now := time.Now().UTC()
 	for i := range rows {
-		a := rows[i]
-		if a.Status != activityStateStarted || a.LeaseExpiry == "" {
-			continue
-		}
-		exp, perr := time.Parse(time.RFC3339, a.LeaseExpiry)
-		if perr != nil || !now.After(exp) {
-			continue
-		}
-		wf, run := a.Execution.WorkflowId, a.Execution.RunId
-		if a.MaximumAttempts > 0 && a.Attempt >= a.MaximumAttempts {
-			_ = e.FailActivity(ns, wf, run, "lease expired: worker unresponsive", "reaper")
-			continue
-		}
-		a.Status = activityStateScheduled
-		a.Attempt++
-		a.Identity = ""
-		a.LeaseExpiry = ""
-		if err := e.store.put(actKey(ns, wf, run), a); err != nil {
+		if err := e.reapOne(ns, rows[i].Execution.WorkflowId, rows[i].Execution.RunId, now); err != nil {
 			return err
 		}
-		if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_TIMED_OUT", map[string]any{
-			"reason":  "lease expired",
-			"attempt": a.Attempt,
-		}); err != nil {
-			return err
-		}
-		out, _, _ := e.DescribeActivity(ns, wf, run)
-		e.emit(Event{Kind: "activity.timedout", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
 	}
+	return nil
+}
+
+// reapOne reaps one activity if its lease is still expired once its lock is held: a
+// heartbeat, a release or a completion may have landed since the list was read.
+func (e *engine) reapOne(ns, wf, run string, now time.Time) error {
+	unlock := e.lockActivity(ns, wf, run)
+	defer unlock()
+	a, ok, err := e.DescribeActivity(ns, wf, run)
+	if err != nil || !ok {
+		return err
+	}
+	if a.Status != activityStateStarted || a.LeaseExpiry == "" {
+		return nil
+	}
+	exp, perr := time.Parse(time.RFC3339, a.LeaseExpiry)
+	if perr != nil || !now.After(exp) {
+		return nil
+	}
+	if a.MaximumAttempts > 0 && a.Attempt >= a.MaximumAttempts {
+		const cause = "lease expired: worker unresponsive"
+		_ = e.terminalLocked(ns, wf, run, activityStateFailed, "ACTIVITY_TASK_FAILED", "activity.failed",
+			map[string]any{"cause": cause, "identity": "reaper"}, "", cause)
+		return nil
+	}
+	a.Status = activityStateScheduled
+	a.Attempt++
+	a.Identity = ""
+	a.LeaseExpiry = ""
+	if err := e.store.put(actKey(ns, wf, run), *a); err != nil {
+		return err
+	}
+	if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_TIMED_OUT", map[string]any{
+		"reason":  "lease expired",
+		"attempt": a.Attempt,
+	}); err != nil {
+		return err
+	}
+	out, _, _ := e.DescribeActivity(ns, wf, run)
+	e.emit(Event{Kind: "activity.timedout", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
 	return nil
 }
 
@@ -294,6 +402,8 @@ func (e *engine) FailActivity(ns, activityID, runID, cause, identity string) err
 
 // HeartbeatActivity bumps LastHeartbeatTime. Rejects if terminal.
 func (e *engine) HeartbeatActivity(ns, activityID, runID string, details any) error {
+	unlock := e.lockActivity(ns, activityID, runID)
+	defer unlock()
 	a, ok, err := e.DescribeActivity(ns, activityID, runID)
 	if !ok {
 		return fmt.Errorf("activity not found")
@@ -381,6 +491,13 @@ func actKey(ns, activityID, runID string) string {
 // resultField/cause carry the optional bookkeeping for the activity row
 // itself (CompleteActivity sets Result, FailActivity sets FailureCause).
 func (e *engine) activityTerminal(ns, activityID, runID, status, eventType, evKind string, attrs map[string]any, resultField, cause string) error {
+	unlock := e.lockActivity(ns, activityID, runID)
+	defer unlock()
+	return e.terminalLocked(ns, activityID, runID, status, eventType, evKind, attrs, resultField, cause)
+}
+
+// terminalLocked is activityTerminal for a caller already holding the activity's lock.
+func (e *engine) terminalLocked(ns, activityID, runID, status, eventType, evKind string, attrs map[string]any, resultField, cause string) error {
 	a, ok, err := e.DescribeActivity(ns, activityID, runID)
 	if !ok {
 		return fmt.Errorf("activity not found")

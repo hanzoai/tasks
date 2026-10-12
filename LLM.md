@@ -47,6 +47,36 @@ Durable workflow execution engine for AI agent orchestration.
   re-encrypts the whole file while holding the shard's one connection, about
   9 s per minute at 1.7 GiB, whether or not anything changed.
 
+## Standalone activities: create, never replace work; release a claim
+
+Every state change of one standalone activity — start, claim, heartbeat, release,
+the reaper, complete/fail/cancel — runs under that activity's lock
+(`lockActivity`, keyed principal|ns|id|run) and re-reads the record it changes, so
+each is a compare-and-swap. Claim and the reaper still pick from a snapshot under the
+namespace's claim lock, then re-check the one row under its own lock: a cancel that
+lands after the snapshot is never claimed or reaped back to life.
+
+- **`StartActivity` creates; it never replaces WORK.** An activity at (ns, id, run)
+  that is SCHEDULED, or STARTED under a claim's lease, answers `ErrActivityExists`
+  (HTTP 409), so two starts of one id cannot reset a job a worker holds. A start with
+  the original `requestId` still answers that activity. What is not work may be
+  replaced: a finished activity (its id reused), and a presence record — STARTED by
+  heartbeat, never claimed — which is how a fleet worker re-registers (`fleet`
+  namespace, `hanzo link` / `hanzo gpu connect`).
+- **`ReleaseActivity` / `POST …/activities/{id}/{run}/release` `{"identity"}`**: a
+  compare-and-swap from STARTED-and-claimed-by-identity back to SCHEDULED, keeping the
+  attempt count, `maximumAttempts`, retry policy, input and every timeout; claimant and
+  lease are cleared and `ACTIVITY_TASK_RELEASED` is appended. 200 with the activity;
+  400 without an identity; 404 unknown; 409 when it ended, is not claimed, or is
+  claimed by another identity. Authorized like claim/complete: the org's shard, and
+  the claimant's identity. Cloud serves it at `/v1/workflow/namespaces/{ns}/activities/{id}/{run}/release`.
+
+Tests: `activities_release_test.go` (no start replaces queued or claimed work; the same
+request still answers; a finished id and a presence record are replaced; 32
+concurrent starts make one job with one SCHEDULED event; release keeps every budget and
+refuses another identity, a queued job and a finished one; a release racing a
+completion never resurrects it; the HTTP verb and its statuses).
+
 ## Cron sweeper observability (v1.52.2)
 
 The sweeper reports what it cannot return to a caller. Three `slog` messages
