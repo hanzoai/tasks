@@ -51,7 +51,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 	luxlog "github.com/luxfi/log"
 	"golang.org/x/time/rate"
 )

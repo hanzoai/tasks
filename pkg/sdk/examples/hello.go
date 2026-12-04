@@ -14,7 +14,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // Hello starts a no-input workflow and confirms its execution record

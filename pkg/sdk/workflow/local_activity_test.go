@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // DemoLocalActivity is a named fn used so the stub env can register a

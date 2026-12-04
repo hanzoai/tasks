@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/tasks/routing"
+	"hanzo.ai/tasks/pkg/tasks/routing"
 )
 
 func TestRouter_LeaderDeterministic(t *testing.T) {

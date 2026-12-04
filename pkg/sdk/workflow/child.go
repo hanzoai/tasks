@@ -3,7 +3,7 @@
 package workflow
 
 import (
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // ChildWorkflowFuture is the handle returned by ExecuteChildWorkflow.

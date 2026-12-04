@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/workflow"
+	"hanzo.ai/tasks/pkg/sdk/workflow"
 )
 
 // TestSelect_FanInSettlesInOrder settles five parallel futures with

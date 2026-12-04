@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/sdk/workflow"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/workflow"
 )
 
 // Phase-2a replay decider. A workflow task carries the run's event-sourced

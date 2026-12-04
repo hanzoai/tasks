@@ -14,7 +14,7 @@ import (
 
 	"github.com/luxfi/consensus"
 
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/replication"
 )
 
 // Transport abstracts the cluster wire so tests can swap a memory bus

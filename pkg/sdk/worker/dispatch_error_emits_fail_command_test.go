@@ -7,9 +7,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
-	"github.com/hanzoai/tasks/pkg/sdk/workflow"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/workflow"
 )
 
 // Red §5.7: workflow return errors were previously silently

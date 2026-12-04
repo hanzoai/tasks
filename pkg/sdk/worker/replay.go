@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
-	"github.com/hanzoai/tasks/pkg/sdk/workflow"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/workflow"
 )
 
 // Phase-2a replay decider support: a workflow task carries the run's full

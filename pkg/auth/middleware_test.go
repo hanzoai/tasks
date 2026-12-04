@@ -17,7 +17,7 @@ import (
 	"math/big"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 )
 
 // signedToken returns a JWT signed with key, naming it by kid.

@@ -17,13 +17,13 @@ import (
 	"math/big"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 
-	"github.com/hanzoai/tasks/pkg/auth"
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/sdk/worker"
-	"github.com/hanzoai/tasks/pkg/sdk/workflow"
-	"github.com/hanzoai/tasks/pkg/tasks"
+	"hanzo.ai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/worker"
+	"hanzo.ai/tasks/pkg/sdk/workflow"
+	"hanzo.ai/tasks/pkg/tasks"
 	luxlog "github.com/luxfi/log"
 )
 

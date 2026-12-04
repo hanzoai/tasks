@@ -17,10 +17,10 @@ import (
 	// opens through it (never modernc directly) so a store embedded in the unified
 	// cloud binary shares that single registration instead of double-registering
 	// "sqlite" and panicking at init.
-	"github.com/hanzoai/cek"
-	"github.com/hanzoai/namespace"
-	hanzosqlite "github.com/hanzoai/sqlite"
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
+	"hanzo.ai/cek"
+	"hanzo.ai/namespace"
+	hanzosqlite "hanzo.ai/sqlite"
+	"hanzo.ai/tasks/pkg/tasks/replication"
 )
 
 // Shard owns one SQLite file. WAL mode + foreign keys + 5s busy

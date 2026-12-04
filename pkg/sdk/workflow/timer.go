@@ -21,7 +21,7 @@ package workflow
 import (
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // NewTimer schedules a durable timer that fires after d of workflow

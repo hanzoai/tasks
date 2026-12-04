@@ -10,7 +10,7 @@
 // Mount the returned handler at /_/tasks/ in the tasksd HTTP router
 // so it serves the SPA shell for every non-API request:
 //
-//	import tasksui "github.com/hanzoai/tasks/ui"
+//	import tasksui "hanzo.ai/tasks/ui"
 //	router.PathPrefix("/_/tasks/").Handler(http.StripPrefix("/_/tasks", tasksui.Handler()))
 //
 // API routes under /v1/* take precedence via earlier route

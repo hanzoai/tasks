@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/authz/edge"
+	"hanzo.ai/authz/edge"
 )
 
 // JWTConfig configures the validator. An empty JWKSURL disables JWT validation, and

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/sdk/examples"
-	"github.com/hanzoai/tasks/pkg/tasks"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/examples"
+	"hanzo.ai/tasks/pkg/tasks"
 )
 
 // boot starts an embedded tasksd on a random port and returns a wired

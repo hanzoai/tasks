@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/sdk/worker"
-	"github.com/hanzoai/tasks/pkg/tasks"
-	"github.com/hanzoai/tasks/pkg/tasks/internal/dbtest"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/worker"
+	"hanzo.ai/tasks/pkg/tasks"
+	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
 	luxlog "github.com/luxfi/log"
 )
 

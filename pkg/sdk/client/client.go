@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/converter"
+	"hanzo.ai/tasks/pkg/sdk/converter"
 	"github.com/luxfi/zap"
 )
 

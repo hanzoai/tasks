@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
-	"github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/store"
 )
 
 func newMgr(t *testing.T) *store.Manager {

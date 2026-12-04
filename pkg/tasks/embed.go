@@ -23,13 +23,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/authz/edge"
-	"github.com/hanzoai/tasks/pkg/auth"
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	"github.com/hanzoai/tasks/pkg/tasks/migration"
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
-	"github.com/hanzoai/tasks/pkg/tasks/routing"
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/authz/edge"
+	"hanzo.ai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/tasks/migration"
+	"hanzo.ai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/routing"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 	"github.com/luxfi/zap"
 )
 

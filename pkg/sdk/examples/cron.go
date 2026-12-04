@@ -6,7 +6,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 type CronResult struct {

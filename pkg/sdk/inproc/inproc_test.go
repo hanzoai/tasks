@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 	"github.com/luxfi/zap"
 )
 

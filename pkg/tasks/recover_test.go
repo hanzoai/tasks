@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // ── helpers ─────────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/hanzoai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/auth"
 )
 
 // mcpHandler returns a single endpoint that accepts JSON-RPC 2.0 calls

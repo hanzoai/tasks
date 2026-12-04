@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 	"github.com/robfig/cron/v3"
 )
 

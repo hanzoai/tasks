@@ -6,8 +6,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/tasks/internal/dbtest"
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // A move that stopped halfway left rows and a marker saying they are its own: the next

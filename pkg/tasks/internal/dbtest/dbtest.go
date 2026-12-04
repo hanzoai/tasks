@@ -23,7 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 
-	hanzosqlite "github.com/hanzoai/sqlite"
+	hanzosqlite "hanzo.ai/sqlite"
 )
 
 // Env names the PostgreSQL server the postgres leg runs on.
