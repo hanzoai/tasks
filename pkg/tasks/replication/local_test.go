@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/replication"
 )
 
 func TestLocal_AcceptsAndDispatches(t *testing.T) {

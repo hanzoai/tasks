@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // TestSignalWithStartWorkflowOpcode verifies the client stamps the

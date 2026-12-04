@@ -5,7 +5,7 @@ package worker
 import (
 	"context"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // startSubscriptions wires the worker's server-push handlers and

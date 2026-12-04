@@ -8,8 +8,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/hanzoai/cek"
-	"github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/cek"
+	"hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // A principal's encoding must be injective: no two distinct tenants may

@@ -14,7 +14,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // Options configures Dial. Fields mirror the upstream Temporal Options

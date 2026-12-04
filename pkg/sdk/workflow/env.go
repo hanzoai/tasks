@@ -41,7 +41,7 @@ package workflow
 import (
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 	"github.com/luxfi/log"
 )
 

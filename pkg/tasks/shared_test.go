@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/tasks/internal/dbtest"
+	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
 )
 
 // Two engines on one database are two replicas of ONE engine. Each test here holds

@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // The request a client's CreateSchedule sends, decoded the way the ZAP

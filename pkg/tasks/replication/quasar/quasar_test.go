@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
-	"github.com/hanzoai/tasks/pkg/tasks/replication/quasar"
+	"hanzo.ai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/replication/quasar"
 )
 
 func TestQuasar_SingleNodeAccepts(t *testing.T) {

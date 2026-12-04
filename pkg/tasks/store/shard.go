@@ -54,9 +54,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzoai/cek"
-	"github.com/hanzoai/namespace"
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
+	"hanzo.ai/cek"
+	"hanzo.ai/namespace"
+	"hanzo.ai/tasks/pkg/tasks/replication"
 )
 
 // shardSuffix names a shard file. One namespace, one file, one suffix.

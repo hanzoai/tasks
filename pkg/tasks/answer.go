@@ -17,7 +17,7 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // call is what an operation reads: the caller's identity context, the method,

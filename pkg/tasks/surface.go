@@ -21,8 +21,8 @@ import (
 	"path"
 	"strings"
 
-	"github.com/hanzoai/tasks/pkg/auth"
-	"github.com/zap-proto/zip"
+	"hanzo.ai/tasks/pkg/auth"
+	"zap-proto.io/zip"
 )
 
 // root is where the engine answers. Every route below hangs off it.

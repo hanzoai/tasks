@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"time"
 
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // An engine that has kept its rows in shard files moves to a shared database once:

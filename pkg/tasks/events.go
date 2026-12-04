@@ -19,7 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/hanzoai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/auth"
 )
 
 type Event struct {

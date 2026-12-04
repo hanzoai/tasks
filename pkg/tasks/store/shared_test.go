@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/tasks/internal/dbtest"
-	"github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
+	"hanzo.ai/tasks/pkg/tasks/store"
 )
 
 func newShared(t *testing.T, open dbtest.Open) *store.Shared {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/converter"
+	"hanzo.ai/tasks/pkg/sdk/converter"
 )
 
 // WorkflowRun is the handle returned by ExecuteWorkflow /

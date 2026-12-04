@@ -22,15 +22,15 @@ import (
 
 	"strings"
 
-	"github.com/hanzoai/authz/edge"
-	"github.com/hanzoai/tasks/pkg/auth"
-	"github.com/hanzoai/tasks/pkg/tasks"
-	"github.com/hanzoai/tasks/pkg/tasks/migration"
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
-	"github.com/hanzoai/tasks/pkg/tasks/replication/quasar"
-	"github.com/hanzoai/tasks/pkg/tasks/routing"
-	"github.com/hanzoai/tasks/pkg/tasks/store"
-	tasksui "github.com/hanzoai/tasks/ui"
+	"hanzo.ai/authz/edge"
+	"hanzo.ai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/tasks"
+	"hanzo.ai/tasks/pkg/tasks/migration"
+	"hanzo.ai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/replication/quasar"
+	"hanzo.ai/tasks/pkg/tasks/routing"
+	"hanzo.ai/tasks/pkg/tasks/store"
+	tasksui "hanzo.ai/tasks/ui"
 )
 
 // masterKeyEnv supplies the 32-byte root key every shard is encrypted

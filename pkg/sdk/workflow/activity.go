@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // ActivityOptions configures a single activity invocation. Attached

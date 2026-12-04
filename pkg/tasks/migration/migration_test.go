@@ -7,9 +7,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/hanzoai/tasks/pkg/tasks/migration"
-	"github.com/hanzoai/tasks/pkg/tasks/replication"
-	"github.com/hanzoai/tasks/pkg/tasks/store"
+	"hanzo.ai/tasks/pkg/tasks/migration"
+	"hanzo.ai/tasks/pkg/tasks/replication"
+	"hanzo.ai/tasks/pkg/tasks/store"
 )
 
 func TestMigration_HappyPath(t *testing.T) {

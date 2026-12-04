@@ -10,7 +10,7 @@ import (
 	"os"
 	"time"
 
-	storepkg "github.com/hanzoai/tasks/pkg/tasks/store"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // store is the engine-facing facade. Each operation goes to a backend: the

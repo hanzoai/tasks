@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/client"
-	tasks "github.com/hanzoai/tasks/pkg/tasks"
+	"hanzo.ai/tasks/pkg/sdk/client"
+	tasks "hanzo.ai/tasks/pkg/tasks"
 )
 
 // RealtimeResult captures what arrived on the SSE stream during the

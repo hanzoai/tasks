@@ -5,7 +5,7 @@ package workflow
 import (
 	"time"
 
-	"github.com/hanzoai/tasks/pkg/sdk/temporal"
+	"hanzo.ai/tasks/pkg/sdk/temporal"
 )
 
 // LocalActivityOptions configures a single local-activity invocation.

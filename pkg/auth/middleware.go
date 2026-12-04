@@ -17,8 +17,8 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/hanzoai/authz"
-	"github.com/hanzoai/authz/edge"
+	"hanzo.ai/authz"
+	"hanzo.ai/authz/edge"
 )
 
 // The identity header names are the ESTATE's, not this service's: one list, named
