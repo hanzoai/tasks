@@ -4,11 +4,121 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 )
+
+func actOpenKey(ns, activityID, runID string) string {
+	return "actopen/" + ns + "/" + activityID + "/" + runID
+}
+func actOpenPrefix(ns string) string   { return "actopen/" + ns + "/" }
+func actOpenIndexKey(ns string) string { return "actidx/" + ns }
+
+// openActivityEntry stores only the scheduling and lease metadata needed for
+// polling, deferred wakes, and reaping so claim never scans or decodes terminal
+// act/ rows or heavy payload fields (Input, Result, RetryPolicy).
+type openActivityEntry struct {
+	Execution       ExecutionRef `json:"execution"`
+	TaskQueue       string       `json:"taskQueue,omitempty"`
+	Status          string       `json:"status"`
+	StartTime       string       `json:"startTime,omitempty"`
+	NotBefore       string       `json:"notBefore,omitempty"`
+	LeaseExpiry     string       `json:"leaseExpiry,omitempty"`
+	Attempt         int          `json:"attempt,omitempty"`
+	MaximumAttempts int          `json:"maximumAttempts,omitempty"`
+}
+
+func openEntryFrom(a *StandaloneActivity) openActivityEntry {
+	return openActivityEntry{
+		Execution:       a.Execution,
+		TaskQueue:       a.TaskQueue,
+		Status:          a.Status,
+		StartTime:       a.StartTime,
+		NotBefore:       a.NotBefore,
+		LeaseExpiry:     a.LeaseExpiry,
+		Attempt:         a.Attempt,
+		MaximumAttempts: a.MaximumAttempts,
+	}
+}
+
+func (e *engine) putOpenActivity(ns string, a *StandaloneActivity) error {
+	if a == nil {
+		return nil
+	}
+	return e.store.put(actOpenKey(ns, a.Execution.WorkflowId, a.Execution.RunId), openEntryFrom(a))
+}
+
+func (e *engine) delOpenActivity(ns, activityID, runID string) error {
+	return e.store.del(actOpenKey(ns, activityID, runID))
+}
+
+// indexOpenActivities builds actopen/<ns>/... from existing act/<ns>/... rows
+// once when actidx/<ns> is absent, skipping terminal activities. Subsequent
+// calls hit the in-memory sync.Map or single-key actidx/<ns> check in O(1).
+func (e *engine) indexOpenActivities(ns string) error {
+	idxKey := e.principal.String() + "|" + ns
+	if e.actIdxReady != nil {
+		if _, ok := e.actIdxReady.Load(idxKey); ok {
+			return nil
+		}
+	}
+	unlock := e.cl.lock(e.principal.String() + "|actidx|" + ns)
+	defer unlock()
+	if e.actIdxReady != nil {
+		if _, ok := e.actIdxReady.Load(idxKey); ok {
+			return nil
+		}
+	}
+	var built string
+	if ok, err := e.store.get(actOpenIndexKey(ns), &built); err != nil {
+		return err
+	} else if ok {
+		if e.actIdxReady != nil {
+			e.actIdxReady.Store(idxKey, struct{}{})
+		}
+		return nil
+	}
+	after := ""
+	for {
+		var page []openActivityEntry
+		n := 0
+		var last string
+		err := e.store.scan("act/"+ns+"/", after, indexPage, func(key string, body []byte) error {
+			n++
+			last = key
+			var entry openActivityEntry
+			if json.Unmarshal(body, &entry) == nil && entry.Execution.WorkflowId != "" {
+				page = append(page, entry)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for _, r := range page {
+			if isActivityTerminal(r.Status) {
+				continue
+			}
+			if err := e.store.put(actOpenKey(ns, r.Execution.WorkflowId, r.Execution.RunId), r); err != nil {
+				return err
+			}
+		}
+		if n < indexPage {
+			break
+		}
+		after = last
+	}
+	if err := e.store.put(actOpenIndexKey(ns), nowRFC3339()); err != nil {
+		return err
+	}
+	if e.actIdxReady != nil {
+		e.actIdxReady.Store(idxKey, struct{}{})
+	}
+	return nil
+}
 
 // Standalone activities are first-class records keyed by
 // (ns, activityId, runId) under "act/" with their own history under
@@ -88,6 +198,9 @@ func (e *engine) startActivityOnce(ns, scheduleID, activityID, runID string, typ
 		HeartbeatTimeout:       heartbeat,
 		ScheduleId:             scheduleID,
 	}
+	if err := e.putOpenActivity(ns, &a); err != nil {
+		return nil, false, err
+	}
 	if err := e.store.put(actKey(ns, activityID, runID), a); err != nil {
 		return nil, false, err
 	}
@@ -138,53 +251,115 @@ func activityLeaseTTL(a *StandaloneActivity, fallback time.Duration) time.Durati
 // no two ever claim the same activity. Returns (nil,false,nil) when the queue
 // is empty.
 func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, error) {
+	a, ok, _, err := e.claimNextActivityOnce(ns, taskQueue, identity, lease)
+	return a, ok, err
+}
+
+func (e *engine) claimNextActivityOnce(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, time.Duration, error) {
 	if _, ok, _ := e.DescribeNamespace(ns); !ok {
-		return nil, false, fmt.Errorf("namespace %q not registered", ns)
+		return nil, false, 0, fmt.Errorf("namespace %q not registered", ns)
+	}
+	if err := e.indexOpenActivities(ns); err != nil {
+		return nil, false, 0, err
 	}
 	unlock := e.cl.lock(e.principal.String() + "|claim|" + ns)
 	defer unlock()
-	if err := e.reapExpiredLeases(ns); err != nil {
-		return nil, false, err
-	}
-	rows, err := listInto[StandaloneActivity](e.store, fmt.Sprintf("act/%s/", ns))
+	entries, err := listInto[openActivityEntry](e.store, actOpenPrefix(ns))
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].StartTime == rows[j].StartTime {
-			return rows[i].Execution.WorkflowId < rows[j].Execution.WorkflowId
-		}
-		return rows[i].StartTime < rows[j].StartTime
-	})
 	now := time.Now().UTC()
-	for i := range rows {
-		a := rows[i]
-		if a.Status != activityStateScheduled {
+	if len(entries) > 0 {
+		reaped := false
+		for i := range entries {
+			en := entries[i]
+			if en.Status != activityStateStarted || en.LeaseExpiry == "" {
+				continue
+			}
+			exp, perr := time.Parse(time.RFC3339, en.LeaseExpiry)
+			if perr != nil || !now.After(exp) {
+				continue
+			}
+			reaped = true
+			wf, run := en.Execution.WorkflowId, en.Execution.RunId
+			if en.MaximumAttempts > 0 && en.Attempt >= en.MaximumAttempts {
+				_ = e.FailActivity(ns, wf, run, "lease expired: worker unresponsive", "reaper")
+				continue
+			}
+			if err := e.reapOne(ns, wf, run, now); err != nil {
+				return nil, false, 0, err
+			}
+		}
+		if reaped {
+			entries, err = listInto[openActivityEntry](e.store, actOpenPrefix(ns))
+			if err != nil {
+				return nil, false, 0, err
+			}
+			now = time.Now().UTC()
+		}
+	}
+
+	var nextWake time.Duration
+	for i := range entries {
+		en := &entries[i]
+		if en.Status != activityStateScheduled || en.NotBefore == "" {
 			continue
 		}
-		if taskQueue != "" && a.TaskQueue != taskQueue {
+		if taskQueue != "" && en.TaskQueue != taskQueue {
 			continue
 		}
-		if activityDeferredUntilAfter(&a, now) {
+		nb, err := time.Parse(time.RFC3339, en.NotBefore)
+		if err != nil {
 			continue
 		}
-		wf, run := a.Execution.WorkflowId, a.Execution.RunId
+		if d := nb.Sub(now); d > 0 && (nextWake == 0 || d < nextWake) {
+			nextWake = d
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].StartTime == entries[j].StartTime {
+			return entries[i].Execution.WorkflowId < entries[j].Execution.WorkflowId
+		}
+		return entries[i].StartTime < entries[j].StartTime
+	})
+	for i := range entries {
+		en := entries[i]
+		if en.Status != activityStateScheduled {
+			continue
+		}
+		if taskQueue != "" && en.TaskQueue != taskQueue {
+			continue
+		}
+		if notBeforeAfter(en.NotBefore, now) {
+			continue
+		}
+		wf, run := en.Execution.WorkflowId, en.Execution.RunId
 		unlockAct := e.lockActivity(ns, wf, run)
 		cur, ok, _ := e.DescribeActivity(ns, wf, run)
-		if !ok || cur.Status != activityStateScheduled || activityDeferredUntilAfter(cur, now) {
-			unlockAct() // changed hands or deferred since the list was read
+		if !ok || isActivityTerminal(cur.Status) {
+			_ = e.delOpenActivity(ns, wf, run)
+			unlockAct()
 			continue
 		}
-		a = *cur
+		if cur.Status != activityStateScheduled || activityDeferredUntilAfter(cur, now) {
+			unlockAct() // changed hands or deferred since the index was read
+			continue
+		}
+		a := *cur
 		nowClaim := time.Now().UTC()
 		a.Status = activityStateStarted
 		a.Identity = identity
 		a.NotBefore = ""
 		a.LastHeartbeatTime = nowClaim.Format(time.RFC3339)
 		a.LeaseExpiry = nowClaim.Add(activityLeaseTTL(&a, lease)).Format(time.RFC3339)
+		if err := e.putOpenActivity(ns, &a); err != nil {
+			unlockAct()
+			return nil, false, 0, err
+		}
 		if err := e.store.put(actKey(ns, wf, run), a); err != nil {
 			unlockAct()
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_STARTED", map[string]any{
 			"identity":    identity,
@@ -192,25 +367,32 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 			"leaseExpiry": a.LeaseExpiry,
 		}); err != nil {
 			unlockAct()
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		unlockAct()
 		out, _, _ := e.DescribeActivity(ns, wf, run)
 		e.emit(Event{Kind: "activity.started", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
-		return out, true, nil
+		return out, true, 0, nil
 	}
-	return nil, false, nil
+	return nil, false, nextWake, nil
 }
 
-func activityDeferredUntilAfter(a *StandaloneActivity, now time.Time) bool {
-	if a == nil || a.NotBefore == "" {
+func notBeforeAfter(notBefore string, now time.Time) bool {
+	if notBefore == "" {
 		return false
 	}
-	nb, err := time.Parse(time.RFC3339, a.NotBefore)
+	nb, err := time.Parse(time.RFC3339, notBefore)
 	if err != nil {
 		return false
 	}
 	return now.Before(nb)
+}
+
+func activityDeferredUntilAfter(a *StandaloneActivity, now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	return notBeforeAfter(a.NotBefore, now)
 }
 
 func formatNotBefore(now time.Time, d time.Duration) string {
@@ -238,7 +420,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 	subID, ch := e.broker.subscribe()
 	defer e.broker.unsubscribe(subID)
 
-	a, ok, err := e.ClaimNextActivity(ns, taskQueue, identity, lease)
+	a, ok, nextReady, err := e.claimNextActivityOnce(ns, taskQueue, identity, lease)
 	if err != nil || ok {
 		return a, ok, err
 	}
@@ -250,7 +432,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 			return nil, false, nil
 		}
 		wake := rem
-		if nextReady := e.nextDeferredWake(ns, taskQueue); nextReady > 0 && nextReady < wake {
+		if nextReady > 0 && nextReady < wake {
 			wake = nextReady
 		}
 		timer := time.NewTimer(wake)
@@ -273,41 +455,11 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 				continue
 			}
 		}
-		a, ok, err = e.ClaimNextActivity(ns, taskQueue, identity, lease)
+		a, ok, nextReady, err = e.claimNextActivityOnce(ns, taskQueue, identity, lease)
 		if err != nil || ok {
 			return a, ok, err
 		}
 	}
-}
-
-func (e *engine) nextDeferredWake(ns, taskQueue string) time.Duration {
-	rows, err := listInto[StandaloneActivity](e.store, fmt.Sprintf("act/%s/", ns))
-	if err != nil {
-		return 0
-	}
-	now := time.Now().UTC()
-	var best time.Duration
-	for i := range rows {
-		a := &rows[i]
-		if a.Status != activityStateScheduled || a.NotBefore == "" {
-			continue
-		}
-		if taskQueue != "" && a.TaskQueue != taskQueue {
-			continue
-		}
-		nb, err := time.Parse(time.RFC3339, a.NotBefore)
-		if err != nil {
-			continue
-		}
-		d := nb.Sub(now)
-		if d <= 0 {
-			return time.Millisecond
-		}
-		if best == 0 || d < best {
-			best = d
-		}
-	}
-	return best
 }
 
 // reapExpiredLeases returns each STARTED activity in ns whose lease elapsed
@@ -317,7 +469,10 @@ func (e *engine) nextDeferredWake(ns, taskQueue string) time.Duration {
 // they are presence/heartbeat records, not claimed jobs. Callers on the claim
 // path hold the ns claim lock; the background sweep calls it directly.
 func (e *engine) reapExpiredLeases(ns string) error {
-	rows, err := listInto[StandaloneActivity](e.store, fmt.Sprintf("act/%s/", ns))
+	if err := e.indexOpenActivities(ns); err != nil {
+		return err
+	}
+	rows, err := listInto[openActivityEntry](e.store, actOpenPrefix(ns))
 	if err != nil {
 		return err
 	}
@@ -350,8 +505,15 @@ func (e *engine) reapOne(ns, wf, run string, now time.Time) error {
 	unlock := e.lockActivity(ns, wf, run)
 	defer unlock()
 	a, ok, err := e.DescribeActivity(ns, wf, run)
-	if err != nil || !ok || a.Status != activityStateStarted || a.LeaseExpiry == "" {
+	if err != nil {
 		return err
+	}
+	if !ok || isActivityTerminal(a.Status) {
+		_ = e.delOpenActivity(ns, wf, run)
+		return nil
+	}
+	if a.Status != activityStateStarted || a.LeaseExpiry == "" {
+		return nil
 	}
 	if exp, perr := time.Parse(time.RFC3339, a.LeaseExpiry); perr != nil || !now.After(exp) {
 		return nil
@@ -360,6 +522,9 @@ func (e *engine) reapOne(ns, wf, run string, now time.Time) error {
 	a.Attempt++
 	a.Identity = ""
 	a.LeaseExpiry = ""
+	if err := e.putOpenActivity(ns, a); err != nil {
+		return err
+	}
 	if err := e.store.put(actKey(ns, wf, run), *a); err != nil {
 		return err
 	}
@@ -423,6 +588,53 @@ func (e *engine) DescribeActivity(ns, activityID, runID string) (*StandaloneActi
 	return &a, true, err
 }
 
+// WaitActivity blocks until the standalone activity (ns, activityID, runID)
+// reaches a terminal state (COMPLETED, FAILED, CANCELED) or ctx expires, using
+// event-driven broker delivery (and PostgreSQL NOTIFY across replicas) with zero
+// polling.
+func (e *engine) WaitActivity(ctx context.Context, ns, activityID, runID string) (*StandaloneActivity, error) {
+	subID, ch := e.broker.subscribe()
+	defer e.broker.unsubscribe(subID)
+
+	a, ok, err := e.DescribeActivity(ns, activityID, runID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("activity %s/%s not found", activityID, runID)
+	}
+	if isActivityTerminal(a.Status) {
+		return a, nil
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case ev, open := <-ch:
+			if !open {
+				return nil, context.Canceled
+			}
+			if ev.OrgID != e.principal.Org || ev.Namespace != ns || ev.WorkflowID != activityID || ev.RunID != runID {
+				continue
+			}
+			switch ev.Kind {
+			case "activity.completed", "activity.failed", "activity.canceled":
+				a, ok, err = e.DescribeActivity(ns, activityID, runID)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, fmt.Errorf("activity %s/%s not found", activityID, runID)
+				}
+				if isActivityTerminal(a.Status) {
+					return a, nil
+				}
+			}
+		}
+	}
+}
+
 // CancelActivity transitions the activity to CANCELED. Rejected if the
 // activity is already in a terminal state.
 func (e *engine) CancelActivity(ns, activityID, runID, reason, identity string) error {
@@ -469,6 +681,9 @@ func (e *engine) ReleaseActivity(ns, activityID, runID, reason, identity string,
 	a.DeferCount++
 	a.LastBusyReason = reason
 	a.NotBefore = formatNotBefore(now, delay)
+	if err := e.putOpenActivity(ns, a); err != nil {
+		return err
+	}
 	if err := e.store.put(actKey(ns, activityID, runID), *a); err != nil {
 		return err
 	}
@@ -511,6 +726,9 @@ func (e *engine) FailActivity(ns, activityID, runID, cause, identity string) err
 		a.LeaseExpiry = ""
 		a.FailureCause = cause
 		a.NotBefore = formatNotBefore(now, backoff)
+		if err := e.putOpenActivity(ns, a); err != nil {
+			return err
+		}
 		if err := e.store.put(actKey(ns, activityID, runID), *a); err != nil {
 			return err
 		}
@@ -604,6 +822,9 @@ func (e *engine) HeartbeatActivity(ns, activityID, runID string, details any) er
 	// leaves it be. Unclaimed presence records (no lease) stay lease-free.
 	if a.LeaseExpiry != "" {
 		a.LeaseExpiry = time.Now().UTC().Add(activityLeaseTTL(a, 0)).Format(time.RFC3339)
+	}
+	if err := e.putOpenActivity(ns, a); err != nil {
+		return err
 	}
 	if err := e.store.put(actKey(ns, activityID, runID), *a); err != nil {
 		return err
@@ -705,6 +926,9 @@ func (e *engine) activityTerminalLocked(ns, activityID, runID string, a *Standal
 		a.FailureCause = cause
 	}
 	if err := e.store.put(actKey(ns, activityID, runID), *a); err != nil {
+		return err
+	}
+	if err := e.delOpenActivity(ns, activityID, runID); err != nil {
 		return err
 	}
 	if _, err := e.appendActivityHistory(ns, activityID, runID, eventType, attrs); err != nil {

@@ -24,6 +24,10 @@ import (
 //	idem/<ns>/<workflowId>/<requestId>
 //	wfopen/<ns>/<workflowId>/<runId>
 //	wfidx/<ns>
+//	act/<ns>/<activityId>/<runId>
+//	ahist/<ns>/<activityId>/<runId>/<eventId>
+//	actopen/<ns>/<activityId>/<runId>
+//	actidx/<ns>
 //	purge/<ns>
 func NsFromKey(key string) (kind, ns, rest string, ok bool) {
 	slash := strings.IndexByte(key, '/')

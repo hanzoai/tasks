@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // Shared keeps every tenant's rows in the tables of ONE database that several
@@ -569,4 +571,81 @@ func RowSum(key string, value []byte) uint64 {
 	h.Write([]byte{0})
 	h.Write(value)
 	return binary.BigEndian.Uint64(h.Sum(nil)[:8])
+}
+
+// Notify publishes a PostgreSQL LISTEN/NOTIFY payload on channel (no-op on SQLite).
+func (s *Shared) Notify(ctx context.Context, channel, payload string) error {
+	if s == nil || !s.pg || s.closed.Load() || !validPGChannel(channel) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `SELECT pg_notify($1, $2)`, channel, payload)
+	return err
+}
+
+// Listen subscribes a dedicated connection to PostgreSQL NOTIFY events on channel
+// and forwards each payload to fn until ctx is canceled (no-op on SQLite).
+func (s *Shared) Listen(ctx context.Context, channel string, fn func(payload string)) {
+	if s == nil || !s.pg || s.closed.Load() || fn == nil || !validPGChannel(channel) {
+		return
+	}
+	backoff := time.Second
+	for ctx.Err() == nil && !s.closed.Load() {
+		err := s.listenOnce(ctx, channel, fn)
+		if ctx.Err() != nil || s.closed.Load() {
+			return
+		}
+		if err == nil {
+			backoff = time.Second
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func (s *Shared) listenOnce(ctx context.Context, channel string, fn func(payload string)) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return conn.Raw(func(driverConn any) error {
+		sc, ok := driverConn.(*stdlib.Conn)
+		if !ok {
+			return errors.New("store.Listen: unexpected driver connection")
+		}
+		pc := sc.Conn()
+		if _, err := pc.Exec(ctx, "LISTEN "+channel); err != nil {
+			return err
+		}
+		for {
+			n, err := pc.WaitForNotification(ctx)
+			if err != nil {
+				return err
+			}
+			if n != nil {
+				fn(n.Payload)
+			}
+		}
+	})
+}
+
+func validPGChannel(ch string) bool {
+	if ch == "" {
+		return false
+	}
+	for i := 0; i < len(ch); i++ {
+		c := ch[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }

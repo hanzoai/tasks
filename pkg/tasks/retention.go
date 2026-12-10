@@ -291,7 +291,7 @@ func (e *engine) purgeActivityRun(ns string, ref ExecutionRef, cutoff time.Time)
 			return false, err
 		}
 	}
-	return true, e.delAll(append(keys, actKey(ns, id, run)))
+	return true, e.delAll(append(keys, actOpenKey(ns, id, run), actKey(ns, id, run)))
 }
 
 // delAll deletes keys in order through the replicated delete path.

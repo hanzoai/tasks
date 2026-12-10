@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/temporal"
@@ -68,10 +69,26 @@ type engine struct {
 	// and the count must follow the work, not the view; keys are
 	// principal-qualified for the same reason.
 	fails *failTracker
+	// actIdxReady caches "<principal>|<ns>" once indexOpenActivities has confirmed
+	// actidx/<ns> exists, avoiding repeated store lookups on idle activity polling.
+	actIdxReady *sync.Map
+	// schedWake wakes runScheduler immediately when schedules or cancel marks change.
+	schedWake chan struct{}
 }
 
 func newEngine(s *store) *engine {
-	return &engine{store: s, broker: newBroker(), disp: newDispatcher(), workers: newWorkerRegistry(), cl: newSolo(), later: newDeferred(), sweep: defaultTiming.sweep, log: slog.Default(), fails: newFailTracker(failReportThrottle)}
+	return &engine{store: s, broker: newBroker(), disp: newDispatcher(), workers: newWorkerRegistry(), cl: newSolo(), later: newDeferred(), sweep: defaultTiming.sweep, log: slog.Default(), fails: newFailTracker(failReportThrottle), actIdxReady: &sync.Map{}, schedWake: make(chan struct{}, 1)}
+}
+
+// wakeScheduler nudges runScheduler without blocking the caller.
+func (e *engine) wakeScheduler() {
+	if e == nil || e.schedWake == nil {
+		return
+	}
+	select {
+	case e.schedWake <- struct{}{}:
+	default:
+	}
 }
 
 // As returns an engine view scoped to the tenant p. Reads and writes route
@@ -84,7 +101,7 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails}
+	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, actIdxReady: e.actIdxReady, schedWake: e.schedWake}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
@@ -519,6 +536,7 @@ func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identit
 	if err := e.store.put(cancelKey(ns, wf.Execution.WorkflowId, wf.Execution.RunId), cancelMark{Execution: wf.Execution, At: nowRFC3339()}); err != nil {
 		return nil, err
 	}
+	e.wakeScheduler()
 	e.disp.PushCancelRequest(ns, wf.TaskQueue, wf.Execution.WorkflowId, wf.Execution.RunId, reason, identity)
 	e.emit(Event{
 		Kind:       "workflow.cancel_requested",
@@ -555,15 +573,29 @@ func (e *engine) ackCanceled(ns, workflowID, runID, reason, identity string) (*W
 // than cancelTimeout, in every tenant. Called periodically by runScheduler, by the
 // engine that leads the sweep.
 func (e *engine) sweepCanceling() error {
+	_, err := e.sweepCancelingNext()
+	return err
+}
+
+func (e *engine) sweepCancelingNext() (time.Time, error) {
 	type due struct {
 		p           Principal
 		ns, wf, run string
 	}
 	var dues []due
-	cutoff := time.Now().Add(-cancelTimeout)
+	var nextCancel time.Time
+	now := time.Now()
+	cutoff := now.Add(-cancelTimeout)
 	if err := e.store.listEveryTenant("wfcancel/", func(p Principal, key string, body []byte) error {
 		var m cancelMark
-		if unmarshal(body, &m) != nil || !parseTime(m.At, time.Time{}).Before(cutoff) {
+		if unmarshal(body, &m) != nil {
+			return nil
+		}
+		at := parseTime(m.At, time.Time{})
+		if !at.Before(cutoff) {
+			if deadline := at.Add(cancelTimeout); nextCancel.IsZero() || deadline.Before(nextCancel) {
+				nextCancel = deadline
+			}
 			return nil
 		}
 		_, ns, _, ok := storepkg.NsFromKey(key)
@@ -573,12 +605,12 @@ func (e *engine) sweepCanceling() error {
 		dues = append(dues, due{p, ns, m.Execution.WorkflowId, m.Execution.RunId})
 		return nil
 	}); err != nil {
-		return err
+		return nextCancel, err
 	}
 	for _, d := range dues {
 		_, _ = e.As(d.p).AckCanceled(d.ns, d.wf, d.run, "sweep:cancel-timeout", "engine")
 	}
-	return nil
+	return nextCancel, nil
 }
 
 func (e *engine) TerminateWorkflow(ns, workflowId, runId string) (*WorkflowExecution, error) {
@@ -1355,6 +1387,7 @@ func (e *engine) CreateSchedule(s Schedule) error {
 	if err := e.store.put(fmt.Sprintf("sc/%s/%s", s.Namespace, s.ScheduleId), s); err != nil {
 		return err
 	}
+	e.wakeScheduler()
 	e.emit(Event{Kind: "schedule.created", Namespace: s.Namespace, ScheduleID: s.ScheduleId, Data: s})
 	return nil
 }
@@ -1377,7 +1410,11 @@ func (e *engine) DeleteSchedule(ns, id string) error {
 	// deleted while broken never fires again, so nothing else would ever
 	// clear its counter.
 	e.fails.ok(scheduleKey(e.principal, ns, id))
-	return e.store.del(fmt.Sprintf("sc/%s/%s", ns, id))
+	if err := e.store.del(fmt.Sprintf("sc/%s/%s", ns, id)); err != nil {
+		return err
+	}
+	e.wakeScheduler()
+	return nil
 }
 
 func (e *engine) PauseSchedule(ns, id string, paused bool, note string) error {
@@ -1751,46 +1788,71 @@ func (e *engine) reportFire(p Principal, s Schedule, fault error) {
 // rest of the sweep, which any one replica can do for all, runs on the one that leads
 // "sweep". The leadership is what keeps the others from reading every tenant's
 // cancels every tick to find that the leader has acked them.
+// maxIdleSweep caps how long runScheduler sleeps when no cron schedules or
+// canceling workflows have an earlier deadline. Mutations and PG notifications
+// wake it immediately via schedWake.
+const maxIdleSweep = 10 * time.Minute
+
 func (e *engine) runScheduler(stop <-chan struct{}) {
-	t := time.NewTicker(e.sweep)
-	defer t.Stop()
 	for {
+		nextDue := e.sweepOnceNext()
+		wait := maxIdleSweep
+		if !nextDue.IsZero() {
+			if d := time.Until(nextDue); d < wait {
+				wait = max(10*time.Millisecond, d)
+			}
+		}
+		if e.sweep > 0 && e.sweep < time.Second && wait > e.sweep {
+			wait = e.sweep
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-stop:
+			timer.Stop()
 			return
-		case <-t.C:
-			e.sweepOnce()
+		case <-e.schedWake:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
 
-// sweepOnce runs one scheduler tick. Split out of runScheduler's select so
-// tests can drive a tick without waiting on the 5s ticker.
-//
-// The sweep error used to be dropped on the floor (`_ = e.sweepSchedules()`).
-// That made a TOTAL sweep failure — the store refusing the cross-org scan,
-// say — indistinguishable from a quiet night: cron stops firing for every
-// org at once and nothing anywhere says so.
 func (e *engine) sweepOnce() {
-	if err := e.sweepSchedules(); err != nil {
+	_ = e.sweepOnceNext()
+}
+
+func (e *engine) sweepOnceNext() time.Time {
+	nextDue, err := e.sweepSchedulesNext()
+	if err != nil {
 		if n, report := e.fails.fail(sweepAllKey); report {
 			e.log.Error(msgSweepFailed,
 				"org", e.principal.Org, "consecutiveFailures", n, "error", err)
+		}
+		retry := time.Now().Add(e.sweep)
+		if e.sweep <= 0 {
+			retry = time.Now().Add(5 * time.Second)
+		}
+		if nextDue.IsZero() || retry.Before(nextDue) {
+			nextDue = retry
 		}
 	} else {
 		e.fails.ok(sweepAllKey)
 	}
 	if !e.cl.lead("sweep") {
-		return
+		return nextDue
 	}
-	if err := e.sweepCanceling(); err != nil {
+	if nextCancel, err := e.sweepCancelingNext(); err != nil {
 		if n, report := e.fails.fail(sweepCancelKey); report {
 			e.log.Error(msgSweepCancelFailed, "consecutiveFailures", n, "error", err)
 		}
 	} else {
 		e.fails.ok(sweepCancelKey)
+		if !nextCancel.IsZero() && (nextDue.IsZero() || nextCancel.Before(nextDue)) {
+			nextDue = nextCancel
+		}
 	}
 	e.sweepLeases()
+	return nextDue
 }
 
 // sweepCancelKey tracks whole cancel-sweep failures under the same throttle.
@@ -1818,7 +1880,21 @@ func (e *engine) sweepLeases() {
 }
 
 func (e *engine) sweepSchedules() error {
+	_, err := e.sweepSchedulesNext()
+	return err
+}
+
+func (e *engine) sweepSchedulesNext() (time.Time, error) {
 	now := time.Now().UTC()
+	var earliest time.Time
+	consider := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if earliest.IsZero() || t.Before(earliest) {
+			earliest = t
+		}
+	}
 	// Phase 1: COLLECT due schedules. Firing inside the List callback would
 	// nest a query on the same single-connection SQLite shard and deadlock,
 	// so the scan only gathers.
@@ -1837,13 +1913,17 @@ func (e *engine) sweepSchedules() error {
 			return nil
 		}
 		next, ok := nextScheduleFire(s, anchorTime(s, now))
-		if !ok || next.After(now) {
+		if !ok {
+			return nil
+		}
+		if next.After(now) {
+			consider(next)
 			return nil
 		}
 		dues = append(dues, due{principal: p, s: s, tick: next})
 		return nil
 	}); err != nil {
-		return err
+		return earliest, err
 	}
 	// Phase 2: fire AT MOST ONE action per schedule per sweep and re-anchor
 	// at NOW. A schedule that missed many ticks (engine downtime, a long-
@@ -1916,18 +1996,14 @@ func (e *engine) sweepSchedules() error {
 		e.reportFire(d.principal, s, fault)
 		if startErr != nil {
 			// Per-schedule isolation: a broken action skips this entry and
-			// the sweep continues; it is re-attempted next sweep.
-			//
-			// A failed fire is deliberately NOT re-anchored, so the entry
-			// stays due and retries on every 5s tick. A fire that STARTED is
-			// re-anchored even when it went unreached, because the run
-			// exists: re-firing it every tick would spawn a run every 5s on
-			// the strength of a report.
+			// the sweep continues; it is re-attempted soon.
+			consider(now.Add(5 * time.Second))
 			continue
 		}
 		// Re-anchored under the schedule's lock, on the row as it is now: a pause
 		// or an edit that landed while the run started is kept, and a fire that
 		// found its run already made does not count it twice.
+		var nextAfter time.Time
 		if err := oe.editSchedule(s.Namespace, s.ScheduleId, func(cur *Schedule) {
 			if created {
 				cur.Info.ActionCount++
@@ -1935,12 +2011,14 @@ func (e *engine) sweepSchedules() error {
 			cur.Info.UpdateTime = now.Format(time.RFC3339)
 			if n2, ok2 := nextScheduleFire(*cur, now); ok2 {
 				cur.Info.NextActionTime = n2.UTC().Format(time.RFC3339)
+				nextAfter = n2
 			}
 		}); err != nil {
-			return err
+			return earliest, err
 		}
+		consider(nextAfter)
 	}
-	return nil
+	return earliest, nil
 }
 
 // scheduledWorkflowID names the run a schedule's tick starts: the workflow type, as
@@ -1962,7 +2040,11 @@ func (e *engine) editSchedule(ns, id string, fn func(*Schedule)) error {
 		return err
 	}
 	fn(cur)
-	return e.store.put(fmt.Sprintf("sc/%s/%s", ns, id), cur)
+	if err := e.store.put(fmt.Sprintf("sc/%s/%s", ns, id), cur); err != nil {
+		return err
+	}
+	e.wakeScheduler()
+	return nil
 }
 
 // anchorTime returns the timestamp from which the next cron firing

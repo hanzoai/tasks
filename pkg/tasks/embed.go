@@ -197,7 +197,46 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 		tm = *cfg.timing
 	}
 	en.sweep = tm.sweep
-	en.broker.tap = cfg.Relay
+	const tasksNotifyChannel = "hanzo_tasks_events"
+	type pgEventNote struct {
+		Origin     string `json:"o"`
+		Kind       string `json:"k"`
+		OrgID      string `json:"org,omitempty"`
+		Namespace  string `json:"ns,omitempty"`
+		WorkflowID string `json:"wf,omitempty"`
+		RunID      string `json:"run,omitempty"`
+		ScheduleID string `json:"sid,omitempty"`
+	}
+	var pgNotifyCh chan string
+	var instanceID string
+	if st.shared != nil && st.shared.Postgres() {
+		instanceID = newRunId()
+		pgNotifyCh = make(chan string, 256)
+	}
+	if cfg.Relay != nil || pgNotifyCh != nil {
+		origRelay := cfg.Relay
+		en.broker.tap = func(ev Event) {
+			if origRelay != nil {
+				origRelay(ev)
+			}
+			if pgNotifyCh != nil && (strings.HasPrefix(ev.Kind, "activity.") || strings.HasPrefix(ev.Kind, "schedule.")) {
+				if raw, err := json.Marshal(pgEventNote{
+					Origin:     instanceID,
+					Kind:       ev.Kind,
+					OrgID:      ev.OrgID,
+					Namespace:  ev.Namespace,
+					WorkflowID: ev.WorkflowID,
+					RunID:      ev.RunID,
+					ScheduleID: ev.ScheduleID,
+				}); err == nil {
+					select {
+					case pgNotifyCh <- string(raw):
+					default:
+					}
+				}
+			}
+		}
+	}
 	var migr *migration.Coordinator
 	var member *replica
 	if st.mgr != nil {
@@ -283,6 +322,40 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 	}
 	if member != nil {
 		go member.beat(e.tend)
+	}
+	if pgNotifyCh != nil {
+		pgCtx, cancelPG := context.WithCancel(context.Background())
+		go func() {
+			<-stop
+			cancelPG()
+		}()
+		go func() {
+			for {
+				select {
+				case <-pgCtx.Done():
+					return
+				case payload := <-pgNotifyCh:
+					_ = st.shared.Notify(pgCtx, tasksNotifyChannel, payload)
+				}
+			}
+		}()
+		go st.shared.Listen(pgCtx, tasksNotifyChannel, func(payload string) {
+			var note pgEventNote
+			if json.Unmarshal([]byte(payload), &note) != nil || note.Origin == instanceID || note.Kind == "" {
+				return
+			}
+			e.Hear(Event{
+				Kind:       note.Kind,
+				OrgID:      note.OrgID,
+				Namespace:  note.Namespace,
+				WorkflowID: note.WorkflowID,
+				RunID:      note.RunID,
+				ScheduleID: note.ScheduleID,
+			})
+			if strings.HasPrefix(note.Kind, "schedule.") {
+				e.engine.wakeScheduler()
+			}
+		})
 	}
 	e.stop = stop
 
@@ -439,6 +512,12 @@ func (v View) StartActivity(ns, activityID, runID string, typ TypeRef, taskQueue
 // DescribeActivity loads one standalone activity in ns; ok=false when absent.
 func (v View) DescribeActivity(ns, activityID, runID string) (*StandaloneActivity, bool, error) {
 	return v.en.DescribeActivity(ns, activityID, runID)
+}
+
+// WaitActivity blocks until (ns, activityID, runID) reaches a terminal state or
+// ctx expires, using event-driven broker delivery with zero polling.
+func (v View) WaitActivity(ctx context.Context, ns, activityID, runID string) (*StandaloneActivity, error) {
+	return v.en.WaitActivity(ctx, ns, activityID, runID)
 }
 
 // FailureStreaks returns what is broken in ns right now, worst first: one
