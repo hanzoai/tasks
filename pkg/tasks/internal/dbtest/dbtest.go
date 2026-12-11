@@ -65,6 +65,51 @@ func Engines(t *testing.T, body func(t *testing.T, open Open)) {
 	})
 }
 
+// OpenBench opens a single shared database handle for benchmarks: PostgreSQL
+// when TASKS_TEST_SQL_DSN is set, otherwise an on-disk WAL SQLite database in
+// b.TempDir().
+func OpenBench(b *testing.B) (*sql.DB, func()) {
+	b.Helper()
+	if dsn := os.Getenv(Env); dsn != "" {
+		admin, err := sql.Open("pgx", dsn)
+		if err != nil {
+			b.Fatalf("%s: %v", Env, err)
+		}
+		var token [6]byte
+		_, _ = rand.Read(token[:])
+		name := "b_" + hex.EncodeToString(token[:])
+		if _, err := admin.Exec(`CREATE DATABASE ` + name); err != nil {
+			_ = admin.Close()
+			b.Fatalf("create bench db: %v", err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			_ = admin.Close()
+			b.Fatalf("%s: %v", Env, err)
+		}
+		u.Path = "/" + name
+		cfg, err := pgx.ParseConfig(u.String())
+		if err != nil {
+			_ = admin.Close()
+			b.Fatal(err)
+		}
+		db := stdlib.OpenDB(*cfg.Copy())
+		db.SetMaxOpenConns(32)
+		db.SetMaxIdleConns(16)
+		return db, func() {
+			_ = db.Close()
+			_, _ = admin.Exec(`DROP DATABASE ` + name + ` WITH (FORCE)`)
+			_ = admin.Close()
+		}
+	}
+	path := filepath.Join(b.TempDir(), "bench.db")
+	db, err := hanzosqlite.OpenPragma(hanzosqlite.PragmaDSN(path, hanzosqlite.DefaultPragmas), hanzosqlite.DefaultPragmas)
+	if err != nil {
+		b.Fatalf("open %s: %v", path, err)
+	}
+	return db, func() { _ = db.Close() }
+}
+
 // throwaway makes a database on the server dsn names and drops it when the test ends,
 // whatever still holds a connection to it. It answers the DSN of that database.
 func throwaway(t *testing.T, dsn string) string {

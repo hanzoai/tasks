@@ -40,6 +40,13 @@ type backend interface {
 	every(ctx context.Context, prefix string, fn func(p Principal, key string, body []byte) error) error
 	tenants(ctx context.Context) ([]Principal, error)
 	reclaim(ctx context.Context, p Principal, ns string, rebuild bool) error
+	enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error)
+	claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error)
+	mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error)
+	reapExpiredActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
+	reapExpiredActivitiesGlobal(ctx context.Context, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
+	nextActivityDue(ctx context.Context, p Principal, ns, taskQueue string) (nextDueNs, nowNs int64, err error)
+	readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error)
 	close() error
 }
 
@@ -276,6 +283,105 @@ func (f files) reclaim(ctx context.Context, p Principal, ns string, rebuild bool
 	return sh.Reclaim(ctx, rebuild)
 }
 
+func (f files) enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return storepkg.ActivityEnqueueResult{}, err
+	}
+	return sh.EnqueueActivity(ctx, idemKey, build)
+}
+
+func (f files) claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return storepkg.ActivityClaimResult{}, err
+	}
+	return sh.ClaimActivity(ctx, ns, taskQueue, identity, maxReap, reapFn, claimFn)
+}
+
+func (f files) mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sh.MutateActivity(ctx, ns, activityID, runID, mutateFn)
+}
+
+func (f files) reapExpiredActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return nil, err
+	}
+	return sh.ReapExpiredActivities(ctx, ns, taskQueue, limit, reapFn)
+}
+
+func (f files) reapExpiredActivitiesGlobal(ctx context.Context, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error) {
+	tenants, err := f.mgr.ListPrincipals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var all []storepkg.ActivityReapedEvent
+	rem := limit
+	if rem <= 0 {
+		rem = 256
+	}
+	for _, p := range tenants {
+		shards, err := f.mgr.ListShards(ctx, p)
+		if err != nil {
+			return all, err
+		}
+		for _, sh := range shards {
+			if rem <= 0 {
+				return all, nil
+			}
+			ev, err := sh.ReapExpiredActivities(ctx, sh.Namespace(), "", rem, reapFn)
+			if err != nil {
+				return all, err
+			}
+			all = append(all, ev...)
+			rem -= len(ev)
+		}
+	}
+	return all, nil
+}
+
+func (f files) nextActivityDue(ctx context.Context, p Principal, ns, taskQueue string) (int64, int64, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return 0, 0, err
+	}
+	return sh.NextActivityDue(ctx, ns, taskQueue)
+}
+
+func (f files) readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error) {
+	tenants, err := f.mgr.ListPrincipals(ctx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	var out []storepkg.ReadyTenant
+	var bestDue, lastNow int64
+	for _, p := range tenants {
+		sh, err := f.mgr.Get(ctx, p, ns)
+		if err != nil {
+			continue
+		}
+		rt, ok, dueNs, nowNs, err := sh.ReadyTenantSummary(ctx, ns, taskQueue)
+		if err != nil {
+			continue
+		}
+		lastNow = nowNs
+		if ok {
+			out = append(out, rt)
+		} else if dueNs > 0 && (bestDue == 0 || dueNs < bestDue) {
+			bestDue = dueNs
+		}
+	}
+	if lastNow == 0 {
+		lastNow = time.Now().UTC().UnixNano()
+	}
+	return out, bestDue, lastNow, nil
+}
+
 func (f files) close() error { return f.mgr.Close() }
 
 // shared is the backend of a database several replicas open at once.
@@ -308,6 +414,34 @@ func (d shared) every(ctx context.Context, prefix string, fn func(p Principal, k
 func (d shared) tenants(ctx context.Context) ([]Principal, error) { return d.sh.Principals(ctx) }
 
 func (d shared) reclaim(context.Context, Principal, string, bool) error { return nil }
+
+func (d shared) enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error) {
+	return d.sh.EnqueueActivity(ctx, p, idemKey, build)
+}
+
+func (d shared) claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error) {
+	return d.sh.ClaimActivity(ctx, p, ns, taskQueue, identity, maxReap, reapFn, claimFn)
+}
+
+func (d shared) mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error) {
+	return d.sh.MutateActivity(ctx, p, ns, activityID, runID, mutateFn)
+}
+
+func (d shared) reapExpiredActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error) {
+	return d.sh.ReapExpiredActivities(ctx, p, ns, taskQueue, limit, reapFn)
+}
+
+func (d shared) reapExpiredActivitiesGlobal(ctx context.Context, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error) {
+	return d.sh.ReapExpiredActivitiesGlobal(ctx, limit, reapFn)
+}
+
+func (d shared) nextActivityDue(ctx context.Context, p Principal, ns, taskQueue string) (int64, int64, error) {
+	return d.sh.NextActivityDue(ctx, p, ns, taskQueue)
+}
+
+func (d shared) readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error) {
+	return d.sh.ReadyTenants(ctx, ns, taskQueue)
+}
 
 func (d shared) close() error { return d.sh.Close() }
 

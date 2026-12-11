@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luxfi/zap"
 	"hanzo.ai/authz/edge"
 	"hanzo.ai/tasks/pkg/auth"
 	"hanzo.ai/tasks/pkg/sdk/client"
@@ -30,7 +31,6 @@ import (
 	"hanzo.ai/tasks/pkg/tasks/replication"
 	"hanzo.ai/tasks/pkg/tasks/routing"
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
-	"github.com/luxfi/zap"
 )
 
 var base64Std = base64.StdEncoding
@@ -434,6 +434,33 @@ func (e *Embedded) Hear(ev Event) {
 		return
 	}
 	e.engine.broker.deliver(ev)
+	switch ev.Kind {
+	case "activity.scheduled", "activity.deferred", "activity.timedout", "activity.retrying":
+		var tq string
+		var runAtNs int64
+		if a, ok := ev.Data.(*StandaloneActivity); ok && a != nil {
+			tq = a.TaskQueue
+			if a.NotBefore != "" {
+				if t, err := time.Parse(time.RFC3339Nano, a.NotBefore); err == nil {
+					runAtNs = t.UTC().UnixNano()
+				}
+			}
+		} else if m, ok := ev.Data.(map[string]any); ok {
+			tq, _ = m["taskQueue"].(string)
+			if nb, _ := m["notBefore"].(string); nb != "" {
+				if t, err := time.Parse(time.RFC3339Nano, nb); err == nil {
+					runAtNs = t.UTC().UnixNano()
+				}
+			}
+		}
+		e.engine.actNotify.HandleWakeup(storepkg.ActivityWakeup{
+			Principal: Org(ev.OrgID).String(),
+			Namespace: ev.Namespace,
+			TaskQueue: tq,
+			RunAtNs:   runAtNs,
+			Count:     1,
+		})
+	}
 }
 
 // Address returns where the loopback ZAP listener is bound.
@@ -605,6 +632,9 @@ func (e *Embedded) Stop(ctx context.Context) error {
 	e.nodesMu.Unlock()
 	for _, nd := range nodes {
 		nd.Stop()
+	}
+	if e.engine != nil && e.engine.actNotify != nil {
+		e.engine.actNotify.Close()
 	}
 	if e.engine != nil && e.engine.store != nil {
 		_ = e.engine.store.close()
@@ -1668,6 +1698,7 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 			TaskQueue              string       `json:"taskQueue"`
 			Input                  any          `json:"input"`
 			RetryPolicy            *RetryPolicy `json:"retryPolicy"`
+			Priority               int          `json:"priority"`
 			ScheduleToCloseTimeout string       `json:"scheduleToCloseTimeout"`
 			ScheduleToStartTimeout string       `json:"scheduleToStartTimeout"`
 			StartToCloseTimeout    string       `json:"startToCloseTimeout"`
@@ -1678,7 +1709,21 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 		if err := rq.decode(&req); err != nil {
 			return fault(400, err.Error())
 		}
-		a, err := en.StartActivity(ns, req.ActivityId, req.RunId, req.ActivityType, req.TaskQueue, req.Input, req.RetryPolicy, req.ScheduleToCloseTimeout, req.ScheduleToStartTimeout, req.StartToCloseTimeout, req.HeartbeatTimeout, req.Identity, req.RequestId)
+		a, err := en.StartActivityWithOptions(ns, StartActivityOptions{
+			ActivityID:             req.ActivityId,
+			RunID:                  req.RunId,
+			Type:                   req.ActivityType,
+			TaskQueue:              req.TaskQueue,
+			Input:                  req.Input,
+			RetryPolicy:            req.RetryPolicy,
+			Priority:               req.Priority,
+			ScheduleToCloseTimeout: req.ScheduleToCloseTimeout,
+			ScheduleToStartTimeout: req.ScheduleToStartTimeout,
+			StartToCloseTimeout:    req.StartToCloseTimeout,
+			HeartbeatTimeout:       req.HeartbeatTimeout,
+			Identity:               req.Identity,
+			RequestID:              req.RequestId,
+		})
 		if err != nil {
 			return fault(400, err.Error())
 		}
@@ -1700,6 +1745,9 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 			time.Duration(req.WaitSeconds)*time.Second,
 		)
 		if err != nil {
+			if errors.Is(err, ErrTooManyWaiters) {
+				return fault(http.StatusTooManyRequests, err.Error())
+			}
 			return fault(400, err.Error())
 		}
 		if !ok {
@@ -1725,35 +1773,44 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "complete" && rq.method == http.MethodPost:
 		var req struct {
-			Result   any    `json:"result"`
-			Identity string `json:"identity"`
+			Result     any    `json:"result"`
+			Identity   string `json:"identity"`
+			LeaseEpoch int64  `json:"leaseEpoch"`
+			LeaseToken string `json:"leaseToken"`
 		}
 		_ = rq.decode(&req)
-		err := en.CompleteActivity(ns, sub[0], sub[1], req.Result, req.Identity)
+		err := en.CompleteActivityFenced(ns, sub[0], sub[1], req.Result, req.Identity, req.LeaseEpoch, req.LeaseToken)
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "fail" && rq.method == http.MethodPost:
 		var req struct {
-			Cause    string `json:"cause"`
-			Identity string `json:"identity"`
+			Cause      string `json:"cause"`
+			Identity   string `json:"identity"`
+			LeaseEpoch int64  `json:"leaseEpoch"`
+			LeaseToken string `json:"leaseToken"`
 		}
 		_ = rq.decode(&req)
-		err := en.FailActivity(ns, sub[0], sub[1], req.Cause, req.Identity)
+		err := en.FailActivityFenced(ns, sub[0], sub[1], req.Cause, req.Identity, req.LeaseEpoch, req.LeaseToken)
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "release" && rq.method == http.MethodPost:
 		var req struct {
 			Reason       string `json:"reason"`
 			Identity     string `json:"identity"`
 			DelaySeconds int    `json:"delaySeconds"`
+			LeaseEpoch   int64  `json:"leaseEpoch"`
+			LeaseToken   string `json:"leaseToken"`
 		}
 		_ = rq.decode(&req)
-		err := en.ReleaseActivity(ns, sub[0], sub[1], req.Reason, req.Identity, time.Duration(req.DelaySeconds)*time.Second)
+		err := en.ReleaseActivityFenced(ns, sub[0], sub[1], req.Reason, req.Identity, time.Duration(req.DelaySeconds)*time.Second, req.LeaseEpoch, req.LeaseToken)
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "heartbeat" && rq.method == http.MethodPost:
 		var req struct {
-			Details any `json:"details"`
+			Details    any    `json:"details"`
+			Identity   string `json:"identity"`
+			LeaseEpoch int64  `json:"leaseEpoch"`
+			LeaseToken string `json:"leaseToken"`
 		}
 		_ = rq.decode(&req)
-		err := en.HeartbeatActivity(ns, sub[0], sub[1], req.Details)
+		err := en.HeartbeatActivityFenced(ns, sub[0], sub[1], req.Details, req.Identity, req.LeaseEpoch, req.LeaseToken)
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "history" && rq.method == http.MethodGet:
 		afterID := parseInt64(rq.query.Get("after"))

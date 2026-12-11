@@ -59,29 +59,18 @@ func TestOpenActivityIndex_BackfillSkipsTerminal(t *testing.T) {
 	if got.Execution.WorkflowId != "open-sched" {
 		t.Fatalf("claimed %q, want open-sched", got.Execution.WorkflowId)
 	}
-
-	var built string
-	if idxOK, err := en.store.get(actOpenIndexKey(ns), &built); err != nil || !idxOK || built == "" {
-		t.Fatalf("actidx/%s not persisted: ok=%v err=%v", ns, idxOK, err)
-	}
-
-	openRows, err := listInto[openActivityEntry](en.store, actOpenPrefix(ns))
-	if err != nil {
-		t.Fatalf("list actopen: %v", err)
-	}
-	if len(openRows) != 2 {
-		t.Fatalf("actopen count=%d, want 2 (terminal rows must be skipped)", len(openRows))
+	// None of the 200 terminal rows are claimable.
+	if extra, ok, err := en.ClaimNextActivity(ns, "gpu", "worker-2", 30*time.Second); err != nil || ok || extra != nil {
+		t.Fatalf("unexpected claim of terminal row: got=%+v ok=%v err=%v", extra, ok, err)
 	}
 
 	if err := en.CompleteActivity(ns, "open-sched", "r1", "done", "worker-1"); err != nil {
 		t.Fatalf("CompleteActivity: %v", err)
 	}
-	openRows, err = listInto[openActivityEntry](en.store, actOpenPrefix(ns))
-	if err != nil {
-		t.Fatalf("list actopen after complete: %v", err)
-	}
-	if len(openRows) != 1 || openRows[0].Execution.WorkflowId != "open-started" {
-		t.Fatalf("unexpected remaining actopen entries after complete: %+v", openRows)
+	// open-started still has an active lease (NextActivityDue > 0), while open-sched is completed and removed from queue.
+	dueNs, _, err := en.store.be.nextActivityDue(context.Background(), en.principal, ns, "gpu")
+	if err != nil || dueNs == 0 {
+		t.Fatalf("expected active lease due time for open-started, got dueNs=%d err=%v", dueNs, err)
 	}
 }
 
@@ -132,9 +121,6 @@ func TestOpenActivityIndex_LifecycleAndDeferredWake(t *testing.T) {
 	if err := en.store.put(actKey(ns, "life-1", run), *cur); err != nil {
 		t.Fatalf("backdate act lease: %v", err)
 	}
-	if err := en.putOpenActivity(ns, cur); err != nil {
-		t.Fatalf("backdate open lease: %v", err)
-	}
 	finalClaim, ok, err := en.ClaimNextActivity(ns, "q", "w4", 5*time.Second)
 	if err != nil || !ok || finalClaim.Attempt != 3 {
 		t.Fatalf("ClaimNextActivity after lease expiry: ok=%v err=%v got=%+v", ok, err, finalClaim)
@@ -143,12 +129,9 @@ func TestOpenActivityIndex_LifecycleAndDeferredWake(t *testing.T) {
 	if err := en.CompleteActivity(ns, "life-1", run, "ok", "w4"); err != nil {
 		t.Fatalf("CompleteActivity: %v", err)
 	}
-	openRows, err := listInto[openActivityEntry](en.store, actOpenPrefix(ns))
-	if err != nil {
-		t.Fatalf("list actopen: %v", err)
-	}
-	if len(openRows) != 0 {
-		t.Fatalf("expected 0 actopen rows after completion, got %+v", openRows)
+	dueNs, _, err := en.store.be.nextActivityDue(context.Background(), en.principal, ns, "q")
+	if err != nil || dueNs != 0 {
+		t.Fatalf("expected 0 pending due items after completion, got dueNs=%d err=%v", dueNs, err)
 	}
 }
 
@@ -156,10 +139,7 @@ func TestOpenActivityIndex_SelfHealsStaleEntry(t *testing.T) {
 	en, ns := engineFixture(t)
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	// Mark index ready and seed stale entries (terminal act/ + missing act/).
-	if err := en.store.put(actOpenIndexKey(ns), now); err != nil {
-		t.Fatalf("seed actidx: %v", err)
-	}
+	// Writing a terminal act/ row must never expose it in the active queue.
 	if err := en.store.put(actKey(ns, "done-1", "r1"), StandaloneActivity{
 		Execution: ExecutionRef{WorkflowId: "done-1", RunId: "r1"},
 		Type:      TypeRef{Name: "Echo"},
@@ -169,26 +149,13 @@ func TestOpenActivityIndex_SelfHealsStaleEntry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed done act: %v", err)
 	}
-	for _, id := range []string{"done-1", "ghost-1"} {
-		if err := en.store.put(actOpenKey(ns, id, "r1"), openActivityEntry{
-			Execution: ExecutionRef{WorkflowId: id, RunId: "r1"},
-			TaskQueue: "q",
-			Status:    activityStateScheduled,
-			StartTime: now,
-		}); err != nil {
-			t.Fatalf("seed stale actopen %s: %v", id, err)
-		}
-	}
 
 	if got, ok, err := en.ClaimNextActivity(ns, "q", "w1", 10*time.Second); err != nil || ok || got != nil {
 		t.Fatalf("ClaimNextActivity: got=%+v ok=%v err=%v, want (nil,false,nil)", got, ok, err)
 	}
-	openRows, err := listInto[openActivityEntry](en.store, actOpenPrefix(ns))
-	if err != nil {
-		t.Fatalf("list actopen: %v", err)
-	}
-	if len(openRows) != 0 {
-		t.Fatalf("expected stale actopen rows pruned, got %+v", openRows)
+	dueNs, _, err := en.store.be.nextActivityDue(context.Background(), en.principal, ns, "q")
+	if err != nil || dueNs != 0 {
+		t.Fatalf("expected empty active queue, got dueNs=%d err=%v", dueNs, err)
 	}
 }
 
@@ -299,11 +266,8 @@ func TestClaim_ConcurrentWorkersNoDuplicates(t *testing.T) {
 			t.Fatalf("activity %s claimed %d times, want 1", k, c)
 		}
 	}
-	openRows, err := listInto[openActivityEntry](en.store, actOpenPrefix(ns))
-	if err != nil {
-		t.Fatalf("list actopen: %v", err)
-	}
-	if len(openRows) != 0 {
-		t.Fatalf("expected 0 actopen rows after concurrent completion, got %d", len(openRows))
+	dueNs, _, err := en.store.be.nextActivityDue(context.Background(), en.principal, ns, "q")
+	if err != nil || dueNs != 0 {
+		t.Fatalf("expected 0 active queue rows after concurrent completion, got dueNs=%d err=%v", dueNs, err)
 	}
 }

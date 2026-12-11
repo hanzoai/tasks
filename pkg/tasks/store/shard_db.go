@@ -33,6 +33,7 @@ type Shard struct {
 	path       string
 	db         *db
 	replicator replication.Replicator
+	writeMu    sync.Mutex
 	last       atomic.Int64
 	closeOnce  sync.Once
 	closed     atomic.Bool
@@ -95,9 +96,13 @@ func openShard(tenant namespace.Namespace, dir string, p Principal, ns string) (
 	}
 	conn.SetMaxOpenConns(1) // single writer
 	conn.SetMaxIdleConns(1)
-	if _, err := conn.Exec(schemaSQL); err != nil {
+	if _, err := conn.Exec(schemaSQL + shardActivityQueueSchema); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("store.openShard: schema: %w", err)
+	}
+	if err := backfillShardActivityQueue(conn, p); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("store.openShard: backfill: %w", err)
 	}
 	s := &Shard{principal: p, ns: ns, path: path, db: conn}
 	s.last.Store(time.Now().UnixNano())
@@ -342,14 +347,24 @@ func (s *Shard) applyFrame(f replication.Frame) error {
 }
 
 func (s *Shard) localPut(key string, value []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec("INSERT INTO kv(key, value, upd) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd",
 		key, value, time.Now().UnixNano())
-	return err
+	if err != nil {
+		return err
+	}
+	return s.syncQueueForPut(key, value)
 }
 
 func (s *Shard) localDel(key string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec("DELETE FROM kv WHERE key=?", key)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.syncQueueForDel(key)
 }
 
 // prefixUpperBound returns the smallest string greater than every
