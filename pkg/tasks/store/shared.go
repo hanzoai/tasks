@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -51,6 +52,31 @@ type Shared struct {
 	db     *sql.DB
 	pg     bool
 	closed atomic.Bool
+
+	// writeMu serializes SQLite write transactions within this Shared instance.
+	// Unused on PostgreSQL (MVCC + FOR UPDATE SKIP LOCKED).
+	writeMu sync.Mutex
+
+	// claimSem bounds concurrent Postgres claim transactions to the shared pool
+	// budget so bursty 1000-worker wakeups apply backpressure instead of piling
+	// onto database/sql connection wait queues.
+	claimSem chan struct{}
+
+	// Dedicated single-connection PostgreSQL LISTEN/NOTIFY listener (at most 1
+	// connection per Shared store across all tenants/namespaces/workers).
+	originID         string
+	listenMu         sync.Mutex
+	listenStarted    bool
+	listenStop       context.CancelFunc
+	listenDone       chan struct{}
+	listenConnCancel context.CancelFunc
+	listenHealthy    atomic.Bool
+	listenHandlers   []func(ActivityWakeup)
+
+	// Telemetry / testing counters.
+	actQueries    atomic.Int64
+	notifySent    atomic.Int64
+	disableNotify atomic.Bool
 }
 
 // ErrKey is the refusal of a key the database cannot hold.
@@ -60,11 +86,69 @@ var ErrKey = errors.New("store: a key must be valid UTF-8 without NUL, and name 
 // database at once is how a deployment starts, so the migration is serialised on
 // PostgreSQL by a transaction-scoped advisory lock, and each statement is safe to
 // run again.
+//
+// On PostgreSQL, if the caller left db's pool completely unbounded
+// (MaxOpenConnections == 0), OpenShared applies DefaultPoolConfig so a shared
+// multi-tenant store cannot exhaust database connections. Any explicit caller
+// bound (MaxOpenConnections > 0) is preserved.
 func OpenShared(ctx context.Context, db *sql.DB) (*Shared, error) {
 	if db == nil {
 		return nil, errors.New("store.OpenShared: a database is required")
 	}
-	s := &Shared{db: db, pg: postgres(db)}
+	isPG := postgres(db)
+	if isPG && db.Stats().MaxOpenConnections == 0 {
+		applyPoolConfig(db, DefaultPoolConfig())
+	}
+	return openShared(ctx, db, isPG)
+}
+
+// OpenSharedWithPool configures db with cfg (filling zero fields from
+// DefaultPoolConfig) and opens the shared store on that single bounded pool.
+func OpenSharedWithPool(ctx context.Context, db *sql.DB, cfg PoolConfig) (*Shared, error) {
+	if db == nil {
+		return nil, errors.New("store.OpenSharedWithPool: a database is required")
+	}
+	def := DefaultPoolConfig()
+	if cfg.MaxOpenConns <= 0 {
+		cfg.MaxOpenConns = def.MaxOpenConns
+	}
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = min(def.MaxIdleConns, cfg.MaxOpenConns)
+	}
+	if cfg.ConnMaxLifetime <= 0 {
+		cfg.ConnMaxLifetime = def.ConnMaxLifetime
+	}
+	if cfg.ConnMaxIdleTime <= 0 {
+		cfg.ConnMaxIdleTime = def.ConnMaxIdleTime
+	}
+	applyPoolConfig(db, cfg)
+	return openShared(ctx, db, postgres(db))
+}
+
+func applyPoolConfig(db *sql.DB, cfg PoolConfig) {
+	if cfg.MaxOpenConns > 0 {
+		db.SetMaxOpenConns(cfg.MaxOpenConns)
+	}
+	if cfg.MaxIdleConns > 0 {
+		db.SetMaxIdleConns(cfg.MaxIdleConns)
+	}
+	if cfg.ConnMaxLifetime > 0 {
+		db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
+	}
+	if cfg.ConnMaxIdleTime > 0 {
+		db.SetConnMaxIdleTime(cfg.ConnMaxIdleTime)
+	}
+}
+
+func openShared(ctx context.Context, db *sql.DB, isPG bool) (*Shared, error) {
+	s := &Shared{db: db, pg: isPG, originID: NewLeaseToken()[:16]}
+	if isPG {
+		slots := db.Stats().MaxOpenConnections
+		if slots <= 0 || slots > 32 {
+			slots = 32
+		}
+		s.claimSem = make(chan struct{}, slots)
+	}
 	for attempt := 0; ; attempt++ {
 		err := s.migrate(ctx)
 		if err == nil {
@@ -80,6 +164,9 @@ func OpenShared(ctx context.Context, db *sql.DB) (*Shared, error) {
 		}
 	}
 }
+
+// PoolStats returns the underlying shared database pool statistics.
+func (s *Shared) PoolStats() sql.DBStats { return s.db.Stats() }
 
 func isSQLiteBusy(err error) bool {
 	if err == nil {
@@ -108,6 +195,9 @@ func (s *Shared) migrate(ctx context.Context) error {
 			return fmt.Errorf("store.OpenShared: %w", err)
 		}
 	}
+	if err := s.backfillActivityQueueTx(ctx, tx); err != nil {
+		return fmt.Errorf("store.OpenShared: backfill: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store.OpenShared: %w", err)
 	}
@@ -131,7 +221,7 @@ func (s *Shared) schema() []string {
 		// PostgreSQL and the bytes on SQLite. The keys are ordered by their bytes.
 		blob, text = "BYTEA", `TEXT COLLATE "C"`
 	}
-	return []string{
+	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS tasks_kv (
 			kind      ` + text + ` NOT NULL,
 			principal ` + text + ` NOT NULL,
@@ -150,14 +240,30 @@ func (s *Shared) schema() []string {
 			value TEXT NOT NULL
 		)`,
 	}
+	return append(stmts, s.activityQueueSchema()...)
 }
 
 // Postgres reports whether the database is PostgreSQL.
 func (s *Shared) Postgres() bool { return s.pg }
 
-// Close ends the store. The database handle is the caller's and stays open.
+// Close ends the store and stops any background LISTEN connection. The caller's
+// database handle stays open.
 func (s *Shared) Close() error {
 	s.closed.Store(true)
+	s.listenMu.Lock()
+	stop := s.listenStop
+	done := s.listenDone
+	s.listenStop = nil
+	s.listenMu.Unlock()
+	if stop != nil {
+		stop()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
 	return nil
 }
 
@@ -183,6 +289,27 @@ func (s *Shared) Put(ctx context.Context, p Principal, key string, value []byte)
 	kind, err := s.check(key)
 	if err != nil {
 		return err
+	}
+	if kind == "act" {
+		return s.runTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ($1, $2, $3, $4, $5)
+				ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
+				kind, p.String(), key, value, time.Now().UnixNano()); err != nil {
+				return fmt.Errorf("store.Put(%s): %w", key, err)
+			}
+			if ns, actID, runID, ok := ParseActKey(key); ok {
+				if entry, active := ParseActivityQueueEntry(p, key, value); active {
+					if err := upsertQueueRowTx(ctx, tx, entry); err != nil {
+						return fmt.Errorf("store.Put(%s): queue: %w", key, err)
+					}
+				} else {
+					if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
+						return fmt.Errorf("store.Put(%s): queue: %w", key, err)
+					}
+				}
+			}
+			return nil
+		})
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
@@ -216,6 +343,20 @@ func (s *Shared) Del(ctx context.Context, p Principal, key string) error {
 	kind, err := s.check(key)
 	if err != nil {
 		return err
+	}
+	if kind == "act" {
+		return s.runTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
+				kind, p.String(), key); err != nil {
+				return fmt.Errorf("store.Del(%s): %w", key, err)
+			}
+			if ns, actID, runID, ok := ParseActKey(key); ok {
+				if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
+					return fmt.Errorf("store.Del(%s): queue: %w", key, err)
+				}
+			}
+			return nil
+		})
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
 		kind, p.String(), key); err != nil {
@@ -490,10 +631,15 @@ func (s *Shared) Count(ctx context.Context) (int64, error) {
 // Clear removes every row. It is for a move that is starting again over the rows its
 // own earlier attempt left; nothing else clears an engine's state.
 func (s *Shared) Clear(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM tasks_kv`); err != nil {
-		return fmt.Errorf("store.Clear: %w", err)
-	}
-	return nil
+	return s.runTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks_kv`); err != nil {
+			return fmt.Errorf("store.Clear: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks_activity_queue`); err != nil {
+			return fmt.Errorf("store.Clear: queue: %w", err)
+		}
+		return nil
+	})
 }
 
 // Row is one key and its value.
@@ -524,7 +670,8 @@ func (s *Shared) PutMany(ctx context.Context, p Principal, rows []Row) error {
 		var b strings.Builder
 		b.WriteString(`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES `)
 		args := make([]any, 0, n*5)
-		for i, r := range rows[:n] {
+		chunk := rows[:n]
+		for i, r := range chunk {
 			kind, err := s.check(r.Key)
 			if err != nil {
 				return err
@@ -539,6 +686,21 @@ func (s *Shared) PutMany(ctx context.Context, p Principal, rows []Row) error {
 		b.WriteString(` ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`)
 		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 			return fmt.Errorf("store.PutMany: %w", err)
+		}
+		for _, r := range chunk {
+			if strings.HasPrefix(r.Key, "act/") {
+				if ns, actID, runID, ok := ParseActKey(r.Key); ok {
+					if entry, active := ParseActivityQueueEntry(p, r.Key, r.Value); active {
+						if err := upsertQueueRowTx(ctx, tx, entry); err != nil {
+							return fmt.Errorf("store.PutMany: queue: %w", err)
+						}
+					} else {
+						if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
+							return fmt.Errorf("store.PutMany: queue: %w", err)
+						}
+					}
+				}
+			}
 		}
 		rows = rows[n:]
 	}

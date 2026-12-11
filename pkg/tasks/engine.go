@@ -11,12 +11,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	"hanzo.ai/tasks/pkg/sdk/temporal"
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
-	"github.com/robfig/cron/v3"
 )
 
 // cancelTimeout bounds how long a workflow may sit in CANCELING before
@@ -69,15 +68,31 @@ type engine struct {
 	// and the count must follow the work, not the view; keys are
 	// principal-qualified for the same reason.
 	fails *failTracker
-	// actIdxReady caches "<principal>|<ns>" once indexOpenActivities has confirmed
-	// actidx/<ns> exists, avoiding repeated store lookups on idle activity polling.
-	actIdxReady *sync.Map
 	// schedWake wakes runScheduler immediately when schedules or cancel marks change.
 	schedWake chan struct{}
+	actNotify *activityNotifier
+	fair      *fairTenantTracker
 }
 
 func newEngine(s *store) *engine {
-	return &engine{store: s, broker: newBroker(), disp: newDispatcher(), workers: newWorkerRegistry(), cl: newSolo(), later: newDeferred(), sweep: defaultTiming.sweep, log: slog.Default(), fails: newFailTracker(failReportThrottle), actIdxReady: &sync.Map{}, schedWake: make(chan struct{}, 1)}
+	en := &engine{
+		store:     s,
+		broker:    newBroker(),
+		disp:      newDispatcher(),
+		workers:   newWorkerRegistry(),
+		cl:        newSolo(),
+		later:     newDeferred(),
+		sweep:     defaultTiming.sweep,
+		log:       slog.Default(),
+		fails:     newFailTracker(failReportThrottle),
+		schedWake: make(chan struct{}, 1),
+		actNotify: newActivityNotifier(defaultMaxActivityWaiters),
+		fair:      newFairTenantTracker(),
+	}
+	if s != nil && s.shared != nil && s.shared.Postgres() {
+		s.shared.SubscribeActivityWakeups(en.actNotify.HandleWakeup)
+	}
+	return en
 }
 
 // wakeScheduler nudges runScheduler without blocking the caller.
@@ -101,7 +116,7 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, actIdxReady: e.actIdxReady, schedWake: e.schedWake}
+	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
@@ -1860,23 +1875,12 @@ var sweepCancelKey = scheduleKey(Principal{}, "", "cancel")
 
 const msgSweepCancelFailed = "tasks: cancel sweep failed, no stuck cancel was acked this tick"
 
-// sweepLeases reaps expired activity leases across every namespace the
-// (unscoped) engine can see, so a claimed activity stranded by a worker that
-// died and never came back is eventually reclaimed even with no fresh claim
-// to trigger reapExpiredLeases on the hot path. In the org-scoped cloud
-// deployment the per-org shards are invisible to this root sweep — there
-// reclamation rides the claim path (a restarting/peer worker) instead.
+// sweepLeases reaps expired activity leases across every tenant and namespace
+// using the partial lease index (bounded batch, zero full table scans), so a
+// claimed activity stranded by a dead worker is reclaimed even when no worker
+// is actively polling that org.
 func (e *engine) sweepLeases() {
-	namespaces, err := e.ListNamespaces()
-	if err != nil {
-		return
-	}
-	for _, ns := range namespaces {
-		name := ns.NamespaceInfo.Name
-		unlock := e.cl.lock(e.principal.String() + "|claim|" + name)
-		_ = e.reapExpiredLeases(name)
-		unlock()
-	}
+	_ = e.reapExpiredLeasesGlobal()
 }
 
 func (e *engine) sweepSchedules() error {

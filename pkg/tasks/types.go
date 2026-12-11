@@ -177,6 +177,9 @@ type StandaloneActivity struct {
 	// lease is reaped. Empty ⇒ the activity is not lease-managed (e.g. a
 	// presence record heartbeated but never claimed) and the reaper ignores it.
 	LeaseExpiry    string `json:"leaseExpiry,omitempty"`
+	LeaseEpoch     int64  `json:"leaseEpoch,omitempty"`
+	LeaseToken     string `json:"leaseToken,omitempty"`
+	Priority       int    `json:"priority,omitempty"`
 	NotBefore      string `json:"notBefore,omitempty"`
 	DeferCount     int    `json:"deferCount,omitempty"`
 	LastBusyReason string `json:"lastBusyReason,omitempty"`
