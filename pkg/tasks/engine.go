@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -70,8 +71,9 @@ type engine struct {
 	fails *failTracker
 	// schedWake wakes runScheduler immediately when schedules or cancel marks change.
 	schedWake chan struct{}
-	actNotify *activityNotifier
-	fair      *fairTenantTracker
+	actNotify  *activityNotifier
+	fair       *fairTenantTracker
+	listenOnce *sync.Once
 }
 
 func newEngine(s *store) *engine {
@@ -86,13 +88,23 @@ func newEngine(s *store) *engine {
 		log:       slog.Default(),
 		fails:     newFailTracker(failReportThrottle),
 		schedWake: make(chan struct{}, 1),
-		actNotify: newActivityNotifier(defaultMaxActivityWaiters),
-		fair:      newFairTenantTracker(),
-	}
-	if s != nil && s.shared != nil && s.shared.Postgres() {
-		s.shared.SubscribeActivityWakeups(en.actNotify.HandleWakeup)
+		actNotify:  newActivityNotifier(defaultMaxActivityWaiters),
+		fair:       newFairTenantTracker(),
+		listenOnce: new(sync.Once),
 	}
 	return en
+}
+
+// ensureActivityListener lazily starts the single PostgreSQL LISTEN
+// connection for this engine only when a worker actually enters
+// ClaimNextActivityWait, avoiding idle LISTEN backends in passive plugins.
+func (e *engine) ensureActivityListener() {
+	if e == nil || e.listenOnce == nil || e.store == nil || e.store.shared == nil || !e.store.shared.Postgres() {
+		return
+	}
+	e.listenOnce.Do(func() {
+		e.store.shared.SubscribeActivityWakeups(e.actNotify.HandleWakeup)
+	})
 }
 
 // wakeScheduler nudges runScheduler without blocking the caller.
@@ -116,7 +128,7 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair}
+	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
