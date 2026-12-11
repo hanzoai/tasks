@@ -547,6 +547,33 @@ func (v View) WaitActivity(ctx context.Context, ns, activityID, runID string) (*
 	return v.en.WaitActivity(ctx, ns, activityID, runID)
 }
 
+// ClaimNextActivityWait blocks until an eligible activity is ready on (ns, taskQueue)
+// or wait/ctx expires, using indexed claims and event-driven broker/PG LISTEN/NOTIFY
+// wakeups with zero polling.
+func (v View) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration) (*StandaloneActivity, bool, error) {
+	return v.en.ClaimNextActivityWait(ctx, ns, taskQueue, identity, lease, wait)
+}
+
+// CompleteActivity marks a claimed standalone activity succeeded.
+func (v View) CompleteActivity(ns, activityID, runID string, result any, identity string) error {
+	return v.en.CompleteActivity(ns, activityID, runID, result, identity)
+}
+
+// FailActivity marks a claimed standalone activity failed.
+func (v View) FailActivity(ns, activityID, runID, cause, identity string) error {
+	return v.en.FailActivity(ns, activityID, runID, cause, identity)
+}
+
+// HeartbeatActivity extends a claimed standalone activity lease.
+func (v View) HeartbeatActivity(ns, activityID, runID string, details any) error {
+	return v.en.HeartbeatActivity(ns, activityID, runID, details)
+}
+
+// ReleaseActivity releases a claimed standalone activity back to the queue with optional delay.
+func (v View) ReleaseActivity(ns, activityID, runID, reason, identity string, delay time.Duration) error {
+	return v.en.ReleaseActivity(ns, activityID, runID, reason, identity, delay)
+}
+
 // FailureStreaks returns what is broken in ns right now, worst first: one
 // durable row per activity/workflow identity that has failed every attempt
 // since it last succeeded. Empty means nothing is failing.
