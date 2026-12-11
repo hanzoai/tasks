@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1495,12 +1496,34 @@ func (s *Shared) extractPgxConfig(ctx context.Context) (*pgx.ConnConfig, error) 
 	defer func() { _ = conn.Close() }()
 	var cfg *pgx.ConnConfig
 	err = conn.Raw(func(driverConn any) error {
-		sc, ok := driverConn.(*stdlib.Conn)
-		if !ok {
-			return errors.New("not a pgx stdlib connection")
+		cur := driverConn
+		for depth := 0; cur != nil && depth < 16; depth++ {
+			switch c := cur.(type) {
+			case *stdlib.Conn:
+				if pc := c.Conn(); pc != nil {
+					cfg = pc.Config().Copy()
+					return nil
+				}
+				return errors.New("nil pgx stdlib connection")
+			case interface{ PgxConn() *pgx.Conn }:
+				if pc := c.PgxConn(); pc != nil {
+					cfg = pc.Config().Copy()
+					return nil
+				}
+				return errors.New("nil wrapped pgx connection")
+			case interface{ Conn() *pgx.Conn }:
+				if pc := c.Conn(); pc != nil {
+					cfg = pc.Config().Copy()
+					return nil
+				}
+				return errors.New("nil pgx connection")
+			case interface{ Unwrap() driver.Conn }:
+				cur = c.Unwrap()
+				continue
+			}
+			break
 		}
-		cfg = sc.Conn().Config()
-		return nil
+		return errors.New("not a pgx stdlib connection")
 	})
 	if err != nil {
 		return nil, err
