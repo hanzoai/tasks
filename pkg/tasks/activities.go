@@ -138,36 +138,59 @@ func activityLeaseTTL(a *StandaloneActivity, fallback time.Duration) time.Durati
 // no two ever claim the same activity. Returns (nil,false,nil) when the queue
 // is empty.
 func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, error) {
+	a, ok, _, err := e.claimNextActivityWithWake(ns, taskQueue, identity, lease)
+	return a, ok, err
+}
+
+// claimNextActivityWithWake reaps expired leases, claims the oldest ready
+// SCHEDULED activity matching taskQueue, and computes the earliest deferred
+// NotBefore wake duration — all from a SINGLE storage prefix scan of act/<ns>/.
+func (e *engine) claimNextActivityWithWake(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, time.Duration, error) {
 	if _, ok, _ := e.DescribeNamespace(ns); !ok {
-		return nil, false, fmt.Errorf("namespace %q not registered", ns)
+		return nil, false, 0, fmt.Errorf("namespace %q not registered", ns)
 	}
 	unlock := e.cl.lock(e.principal.String() + "|claim|" + ns)
 	defer unlock()
-	if err := e.reapExpiredLeases(ns); err != nil {
-		return nil, false, err
-	}
 	rows, err := listInto[StandaloneActivity](e.store, fmt.Sprintf("act/%s/", ns))
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].StartTime == rows[j].StartTime {
-			return rows[i].Execution.WorkflowId < rows[j].Execution.WorkflowId
-		}
-		return rows[i].StartTime < rows[j].StartTime
-	})
 	now := time.Now().UTC()
+	if err := e.reapExpiredLeasesInRows(ns, rows, now); err != nil {
+		return nil, false, 0, err
+	}
+	var ready []int
+	var nextWake time.Duration
 	for i := range rows {
-		a := rows[i]
+		a := &rows[i]
 		if a.Status != activityStateScheduled {
 			continue
 		}
 		if taskQueue != "" && a.TaskQueue != taskQueue {
 			continue
 		}
-		if activityDeferredUntilAfter(&a, now) {
-			continue
+		if a.NotBefore != "" {
+			if nb, perr := time.Parse(time.RFC3339, a.NotBefore); perr == nil && now.Before(nb) {
+				d := nb.Sub(now)
+				if nextWake == 0 || d < nextWake {
+					nextWake = d
+				}
+				continue
+			}
 		}
+		ready = append(ready, i)
+	}
+	if len(ready) > 1 {
+		sort.Slice(ready, func(i, j int) bool {
+			ri, rj := &rows[ready[i]], &rows[ready[j]]
+			if ri.StartTime == rj.StartTime {
+				return ri.Execution.WorkflowId < rj.Execution.WorkflowId
+			}
+			return ri.StartTime < rj.StartTime
+		})
+	}
+	for _, idx := range ready {
+		a := rows[idx]
 		wf, run := a.Execution.WorkflowId, a.Execution.RunId
 		unlockAct := e.lockActivity(ns, wf, run)
 		cur, ok, _ := e.DescribeActivity(ns, wf, run)
@@ -184,7 +207,7 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 		a.LeaseExpiry = nowClaim.Add(activityLeaseTTL(&a, lease)).Format(time.RFC3339)
 		if err := e.store.put(actKey(ns, wf, run), a); err != nil {
 			unlockAct()
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_STARTED", map[string]any{
 			"identity":    identity,
@@ -192,14 +215,14 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 			"leaseExpiry": a.LeaseExpiry,
 		}); err != nil {
 			unlockAct()
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		unlockAct()
 		out, _, _ := e.DescribeActivity(ns, wf, run)
 		e.emit(Event{Kind: "activity.started", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
-		return out, true, nil
+		return out, true, 0, nil
 	}
-	return nil, false, nil
+	return nil, false, nextWake, nil
 }
 
 func activityDeferredUntilAfter(a *StandaloneActivity, now time.Time) bool {
@@ -238,7 +261,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 	subID, ch := e.broker.subscribe()
 	defer e.broker.unsubscribe(subID)
 
-	a, ok, err := e.ClaimNextActivity(ns, taskQueue, identity, lease)
+	a, ok, nextWake, err := e.claimNextActivityWithWake(ns, taskQueue, identity, lease)
 	if err != nil || ok {
 		return a, ok, err
 	}
@@ -250,64 +273,40 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 			return nil, false, nil
 		}
 		wake := rem
-		if nextReady := e.nextDeferredWake(ns, taskQueue); nextReady > 0 && nextReady < wake {
-			wake = nextReady
+		if nextWake > 0 && nextWake < wake {
+			wake = nextWake
 		}
 		timer := time.NewTimer(wake)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, false, nil
-		case <-timer.C:
-		case ev, open := <-ch:
-			timer.Stop()
-			if !open {
+	waitLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
 				return nil, false, nil
-			}
-			if ev.OrgID != e.principal.Org || ev.Namespace != ns {
-				continue
-			}
-			switch ev.Kind {
-			case "activity.scheduled", "activity.deferred", "activity.timedout", "activity.retrying":
-			default:
-				continue
+			case <-timer.C:
+				break waitLoop
+			case ev, open := <-ch:
+				if !open {
+					timer.Stop()
+					return nil, false, nil
+				}
+				if ev.OrgID != e.principal.Org || ev.Namespace != ns {
+					continue waitLoop
+				}
+				switch ev.Kind {
+				case "activity.scheduled", "activity.deferred", "activity.timedout", "activity.retrying":
+					timer.Stop()
+					break waitLoop
+				default:
+					continue waitLoop
+				}
 			}
 		}
-		a, ok, err = e.ClaimNextActivity(ns, taskQueue, identity, lease)
+		a, ok, nextWake, err = e.claimNextActivityWithWake(ns, taskQueue, identity, lease)
 		if err != nil || ok {
 			return a, ok, err
 		}
 	}
-}
-
-func (e *engine) nextDeferredWake(ns, taskQueue string) time.Duration {
-	rows, err := listInto[StandaloneActivity](e.store, fmt.Sprintf("act/%s/", ns))
-	if err != nil {
-		return 0
-	}
-	now := time.Now().UTC()
-	var best time.Duration
-	for i := range rows {
-		a := &rows[i]
-		if a.Status != activityStateScheduled || a.NotBefore == "" {
-			continue
-		}
-		if taskQueue != "" && a.TaskQueue != taskQueue {
-			continue
-		}
-		nb, err := time.Parse(time.RFC3339, a.NotBefore)
-		if err != nil {
-			continue
-		}
-		d := nb.Sub(now)
-		if d <= 0 {
-			return time.Millisecond
-		}
-		if best == 0 || d < best {
-			best = d
-		}
-	}
-	return best
 }
 
 // reapExpiredLeases returns each STARTED activity in ns whose lease elapsed
@@ -321,9 +320,12 @@ func (e *engine) reapExpiredLeases(ns string) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	return e.reapExpiredLeasesInRows(ns, rows, time.Now().UTC())
+}
+
+func (e *engine) reapExpiredLeasesInRows(ns string, rows []StandaloneActivity, now time.Time) error {
 	for i := range rows {
-		a := rows[i]
+		a := &rows[i]
 		if a.Status != activityStateStarted || a.LeaseExpiry == "" {
 			continue
 		}
@@ -334,10 +336,18 @@ func (e *engine) reapExpiredLeases(ns string) error {
 		wf, run := a.Execution.WorkflowId, a.Execution.RunId
 		if a.MaximumAttempts > 0 && a.Attempt >= a.MaximumAttempts {
 			_ = e.FailActivity(ns, wf, run, "lease expired: worker unresponsive", "reaper")
+			a.Status = activityStateFailed
 			continue
 		}
-		if err := e.reapOne(ns, wf, run, now); err != nil {
+		reaped, err := e.reapOne(ns, wf, run, now)
+		if err != nil {
 			return err
+		}
+		if reaped {
+			a.Status = activityStateScheduled
+			a.Attempt++
+			a.Identity = ""
+			a.LeaseExpiry = ""
 		}
 	}
 	return nil
@@ -346,32 +356,32 @@ func (e *engine) reapExpiredLeases(ns string) error {
 // reapOne returns one activity whose lease elapsed to SCHEDULED, on the record as it
 // is under the activity's lock: a heartbeat that landed since the list was read has
 // extended the lease, and the activity is left with its worker.
-func (e *engine) reapOne(ns, wf, run string, now time.Time) error {
+func (e *engine) reapOne(ns, wf, run string, now time.Time) (bool, error) {
 	unlock := e.lockActivity(ns, wf, run)
 	defer unlock()
 	a, ok, err := e.DescribeActivity(ns, wf, run)
 	if err != nil || !ok || a.Status != activityStateStarted || a.LeaseExpiry == "" {
-		return err
+		return false, err
 	}
 	if exp, perr := time.Parse(time.RFC3339, a.LeaseExpiry); perr != nil || !now.After(exp) {
-		return nil
+		return false, nil
 	}
 	a.Status = activityStateScheduled
 	a.Attempt++
 	a.Identity = ""
 	a.LeaseExpiry = ""
 	if err := e.store.put(actKey(ns, wf, run), *a); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := e.appendActivityHistory(ns, wf, run, "ACTIVITY_TASK_TIMED_OUT", map[string]any{
 		"reason":  "lease expired",
 		"attempt": a.Attempt,
 	}); err != nil {
-		return err
+		return false, err
 	}
 	out, _, _ := e.DescribeActivity(ns, wf, run)
 	e.emit(Event{Kind: "activity.timedout", Namespace: ns, WorkflowID: wf, RunID: run, Data: out})
-	return nil
+	return true, nil
 }
 
 // ListActivities returns standalone activities in ns. cursor is the

@@ -3,6 +3,8 @@
 package tasks
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -389,5 +391,75 @@ func TestClaim_LongPollWakesImmediatelyOnScheduleAndRelease(t *testing.T) {
 	}
 	if d := time.Since(tRel); d > 50*time.Millisecond {
 		t.Fatalf("release wake latency=%s, want <50ms", d)
+	}
+}
+
+type countingBackend struct {
+	backend
+	listCalls atomic.Int64
+}
+
+func (c *countingBackend) list(ctx context.Context, p Principal, prefix string, fn func(key string, body []byte) error) error {
+	c.listCalls.Add(1)
+	return c.backend.list(ctx, p, prefix, fn)
+}
+
+// Regression test: ClaimNextActivity must perform at most ONE storage list scan
+// (reap + claim + deferred-wake in a single pass), and ClaimNextActivityWait
+// must perform ZERO extra scans when unrelated broker events arrive while
+// waiting — preventing the CPU scan storm under idle long-poll workers.
+func TestClaim_SingleScanAndZeroChurnOnUnrelatedEvents(t *testing.T) {
+	en, ns := engineFixture(t)
+	cb := &countingBackend{backend: en.store.be}
+	en.store.be = cb
+
+	// Single claim on empty queue must execute exactly 1 prefix scan (not 2).
+	if _, ok, err := en.ClaimNextActivity(ns, "gpu-jobs", "w1", 30*time.Second); err != nil || ok {
+		t.Fatalf("empty claim: ok=%v err=%v", ok, err)
+	}
+	if got := cb.listCalls.Load(); got != 1 {
+		t.Fatalf("ClaimNextActivity list scans=%d, want 1", got)
+	}
+
+	// Long-poll wait flooded with 50 unrelated broker events must still do
+	// only 1 initial scan (0 extra scans during the wait) and wake immediately
+	// when a real activity is scheduled.
+	cb.listCalls.Store(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	type res struct {
+		a   *StandaloneActivity
+		ok  bool
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		a, ok, err := en.ClaimNextActivityWait(ctx, ns, "gpu-jobs", "w1", 30*time.Second, 2*time.Second)
+		done <- res{a, ok, err}
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	for i := 0; i < 50; i++ {
+		en.broker.publish(Event{Kind: "workflow.started", OrgID: en.principal.Org, Namespace: ns})
+		en.broker.publish(Event{Kind: "activity.heartbeat", OrgID: en.principal.Org, Namespace: ns})
+		en.broker.publish(Event{Kind: "activity.scheduled", OrgID: en.principal.Org, Namespace: "other-ns"})
+		en.broker.publish(Event{Kind: "activity.scheduled", OrgID: "other-org", Namespace: ns})
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := cb.listCalls.Load(); got != 1 {
+		t.Fatalf("list scans during 200 unrelated events=%d, want 1", got)
+	}
+
+	if _, err := en.StartActivity(ns, "wake-job", "", TypeRef{Name: "echo"}, "gpu-jobs", nil, nil, "", "", "", "30s", "", ""); err != nil {
+		t.Fatalf("StartActivity: %v", err)
+	}
+	r := <-done
+	if r.err != nil || !r.ok || r.a.Execution.WorkflowId != "wake-job" {
+		t.Fatalf("long-poll wake failed: ok=%v err=%v a=%+v", r.ok, r.err, r.a)
+	}
+	// 1 initial scan + 1 wake scan = 2 total (previously 3+ initial + 200+ on unrelated events).
+	if got := cb.listCalls.Load(); got != 2 {
+		t.Fatalf("total list scans=%d, want 2", got)
 	}
 }
