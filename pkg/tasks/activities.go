@@ -560,6 +560,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 		return nil, false, fmt.Errorf("namespace %q not registered", ns)
 	}
 
+	e.ensureActivityListener()
 	pStr := e.principal.String()
 	w, err := e.actNotify.Register(pStr, ns, taskQueue)
 	if err != nil {

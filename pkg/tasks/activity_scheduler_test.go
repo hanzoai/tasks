@@ -34,8 +34,12 @@ func TestActivityScheduler_IdleZeroQueriesAndLowAllocs(t *testing.T) {
 		t.Cleanup(en.actNotify.Close)
 		regDefaultNS(t, en)
 
-		// On Postgres, wait briefly for the single LISTEN connection to come up.
+		// On Postgres, listener starts lazily on first ClaimNextActivityWait.
 		if st.shared.Postgres() {
+			if st.shared.ListenHealthy() {
+				t.Fatalf("expected lazy Postgres LISTEN not started before wait")
+			}
+			en.ensureActivityListener()
 			deadline := time.Now().Add(3 * time.Second)
 			for !st.shared.ListenHealthy() && time.Now().Before(deadline) {
 				time.Sleep(10 * time.Millisecond)
