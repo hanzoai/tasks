@@ -389,7 +389,7 @@ func (e *Embedded) tend(lapsed []string) {
 		}
 		e.seen.mu.Unlock()
 	} else if e.engine.later.len() > 0 {
-		if err := e.engine.retryLater(); err != nil {
+		if err := e.engine.retryLaterDue(); err != nil {
 			e.cfg.Logger.Error("tasks: could not look again at work this replica could not deliver", "error", err)
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,6 +58,10 @@ type dispatcher struct {
 
 	// queries[token] → pending query awaiting a worker response.
 	queries map[string]*pendingQuery
+
+	// subVer increments whenever a worker subscribes so deferred recovery
+	// can skip redundant Postgres checks while worker subscriptions are unchanged.
+	subVer atomic.Uint64
 }
 
 type subKey struct {
@@ -165,9 +170,17 @@ func (d *dispatcher) Subscribe(peerID, ns, queue string, kind taskKind) (string,
 	if dispatcherTrace {
 		fmt.Fprintf(os.Stderr, "DISPATCH subscribe peer=%s ns=%s queue=%s kind=%d sub_id=%s subs_total=%d\n", peerID, ns, queue, kind, sub.id, len(d.subs[sub.key]))
 	}
+	d.subVer.Add(1)
 	// Drain any pending tasks for this key.
 	d.drainLocked(sub)
 	return sub.id, nil
+}
+
+func (d *dispatcher) subVersion() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.subVer.Load()
 }
 
 // dispatcherTrace — flip to true via env DISPATCH_TRACE=1 (set in main).
