@@ -727,3 +727,43 @@ func TestShared_EventsReachTheOtherReplicasFeed(t *testing.T) {
 		}
 	})
 }
+
+func TestShared_RetryLaterDueSkipsUnchangedSubscribersAndWakesOnSubscribe(t *testing.T) {
+	dbtest.Engines(t, func(t *testing.T, open dbtest.Open) {
+		a, _ := podPair(t, open)
+		c := newPodWithoutWorker(t, open, "c")
+		run := startWithActivity(t, a, "wf-1")
+		a.die(t)
+		if err := c.en.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		if c.en.later.len() != 1 {
+			t.Fatalf("c.en.later.len() = %d, want 1", c.en.later.len())
+		}
+
+		// No new worker subscribed and reconcile interval hasn't elapsed:
+		// retryLaterDue must skip Postgres without failing or dropping the run.
+		if err := c.en.retryLaterDue(); err != nil {
+			t.Fatalf("retryLaterDue (unchanged): %v", err)
+		}
+		if c.en.later.len() != 1 {
+			t.Fatalf("c.en.later.len() = %d after skipped due check, want 1", c.en.later.len())
+		}
+
+		// When a worker subscribes, subVer increments and retryLaterDue wakes
+		// immediately on the next call, dispatching the deferred activity.
+		c.subscribe(t, "c")
+		if err := c.en.retryLaterDue(); err != nil {
+			t.Fatalf("retryLaterDue (after subscribe): %v", err)
+		}
+		if c.en.later.len() != 0 {
+			t.Fatalf("c.en.later.len() = %d after subscribe, want 0", c.en.later.len())
+		}
+		if _, act := deliveries(c); act != 1 {
+			t.Fatalf("activities delivered = %d, want 1", act)
+		}
+		if rec, _, _ := c.en.getWorkflowActivity("default", "wf-1", run, 0); rec.Owner != c.m.id {
+			t.Fatalf("owner = %q, want %q", rec.Owner, c.m.id)
+		}
+	})
+}

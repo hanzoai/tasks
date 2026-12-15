@@ -610,7 +610,7 @@ func (e *engine) Recover() error {
 					return err
 				}
 				if r := (deferredRun{p, ns, ref.WorkflowId, ref.RunId}); later {
-					e.later.put(r)
+					e.later.putAt(r, e.disp.subVersion(), time.Now().Add(e.later.reconcileInterval()))
 				} else {
 					e.later.drop(r)
 				}
@@ -644,6 +644,20 @@ func (e *engine) aliveFn() (func(owner string) bool, error) {
 }
 
 func (e *engine) recoverRun(ns, wf, run string, alive func(owner string) bool) (later bool, err error) {
+	// Fast read-only pre-check on shared deployments: avoid taking the
+	// distributed Postgres run lock (Shared.Claim + Release) when the run is
+	// still open and every unowned task/activity belongs to queues this
+	// replica does not serve.
+	if e.cl.shared() {
+		laterOnly, needsMutation, err := e.inspectRecoverRun(ns, wf, run, alive)
+		if err != nil {
+			return false, err
+		}
+		if !needsMutation {
+			return laterOnly, nil
+		}
+	}
+
 	unlock := e.lockRun(ns, wf, run)
 	defer unlock()
 	row, ok, err := e.DescribeWorkflow(ns, wf, run)
@@ -685,6 +699,41 @@ func (e *engine) recoverRun(ns, wf, run string, alive func(owner string) bool) (
 	return later, e.scheduleWorkflowTask(ns, wf, run)
 }
 
+func (e *engine) inspectRecoverRun(ns, wf, run string, alive func(owner string) bool) (later bool, needsMutation bool, err error) {
+	row, ok, err := e.DescribeWorkflow(ns, wf, run)
+	if err != nil {
+		return false, false, err
+	}
+	if !ok || isTerminal(row.Status) {
+		return false, true, nil
+	}
+	acts, err := e.listWorkflowActivities(ns, wf, run)
+	if err != nil {
+		return false, false, err
+	}
+	for k := range acts {
+		if acts[k].isTerminal() || alive(acts[k].Owner) {
+			continue
+		}
+		if !e.serves(ns, acts[k].TaskQueue, kindActivity) {
+			later = true
+			continue
+		}
+		return false, true, nil
+	}
+	task, claimed, err := e.getTask(ns, wf, run)
+	if err != nil {
+		return false, false, err
+	}
+	if claimed && (task.Idle || alive(task.Owner)) {
+		return later, false, nil
+	}
+	if !e.serves(ns, row.TaskQueue, kindWorkflow) {
+		return true, false, nil
+	}
+	return false, true, nil
+}
+
 // serves reports whether this engine can hand work for (ns, queue) to a worker. An
 // engine that owns its files is the only one there is, and takes work whether or not
 // its worker is up yet: it waits in the dispatcher for it, as work always has. One of
@@ -701,12 +750,19 @@ func (e *engine) serves(ns, queue string, kind taskKind) bool {
 	return e.disp != nil && e.disp.HasSubscribers(ns, queue, kind)
 }
 
-// deferred is the runs this engine took up and could not deliver: they are looked at
-// again on every beat, and are cheap to look at, where walking every open run again
-// would not be.
+const defaultDeferredReconcileInterval = 60 * time.Second
+
+// deferred is the runs this engine took up and could not deliver: they are checked
+// immediately when worker subscriptions change and reconciled slowly otherwise.
 type deferred struct {
-	mu   sync.Mutex
-	runs map[deferredRun]struct{}
+	mu       sync.Mutex
+	runs     map[deferredRun]deferredState
+	interval time.Duration
+}
+
+type deferredState struct {
+	subVer        uint64
+	nextReconcile time.Time
 }
 
 type deferredRun struct {
@@ -714,11 +770,29 @@ type deferredRun struct {
 	ns, wf, id string
 }
 
-func newDeferred() *deferred { return &deferred{runs: map[deferredRun]struct{}{}} }
+func newDeferred() *deferred {
+	return &deferred{
+		runs:     map[deferredRun]deferredState{},
+		interval: defaultDeferredReconcileInterval,
+	}
+}
+
+func (d *deferred) reconcileInterval() time.Duration {
+	if d.interval > 0 {
+		return d.interval
+	}
+	return defaultDeferredReconcileInterval
+}
 
 func (d *deferred) put(r deferredRun) {
 	d.mu.Lock()
-	d.runs[r] = struct{}{}
+	d.runs[r] = deferredState{}
+	d.mu.Unlock()
+}
+
+func (d *deferred) putAt(r deferredRun, subVer uint64, nextReconcile time.Time) {
+	d.mu.Lock()
+	d.runs[r] = deferredState{subVer: subVer, nextReconcile: nextReconcile}
 	d.mu.Unlock()
 }
 
@@ -728,12 +802,14 @@ func (d *deferred) drop(r deferredRun) {
 	d.mu.Unlock()
 }
 
-func (d *deferred) list() []deferredRun {
+func (d *deferred) due(subVer uint64, now time.Time, force bool) []deferredRun {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := make([]deferredRun, 0, len(d.runs))
-	for r := range d.runs {
-		out = append(out, r)
+	for r, st := range d.runs {
+		if force || st.subVer != subVer || st.nextReconcile.IsZero() || !now.Before(st.nextReconcile) {
+			out = append(out, r)
+		}
 	}
 	return out
 }
@@ -744,19 +820,38 @@ func (d *deferred) len() int {
 	return len(d.runs)
 }
 
-// Retry looks again at the runs this engine could not deliver.
+// Retry looks again at all runs this engine could not deliver.
 func (e *engine) retryLater() error {
+	return e.retryLaterFiltered(true)
+}
+
+// retryLaterDue checks deferred runs whose worker subscriptions changed since the
+// last check or whose slow reconciliation interval elapsed.
+func (e *engine) retryLaterDue() error {
+	return e.retryLaterFiltered(false)
+}
+
+func (e *engine) retryLaterFiltered(force bool) error {
+	subVer := e.disp.subVersion()
+	now := time.Now()
+	due := e.later.due(subVer, now, force)
+	if len(due) == 0 {
+		return nil
+	}
 	alive, err := e.aliveFn()
 	if err != nil {
 		return err
 	}
-	for _, r := range e.later.list() {
+	next := now.Add(e.later.reconcileInterval())
+	for _, r := range due {
 		later, err := e.As(r.p).recoverRun(r.ns, r.wf, r.id, alive)
 		if err != nil {
 			return err
 		}
 		if !later {
 			e.later.drop(r)
+		} else {
+			e.later.putAt(r, subVer, next)
 		}
 	}
 	return nil
