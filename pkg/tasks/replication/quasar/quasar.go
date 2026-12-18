@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/consensus"
+	"lux.network/consensus"
 
 	"hanzo.ai/tasks/pkg/tasks/replication"
 )
@@ -49,7 +49,7 @@ type QuasarConfig struct {
 // fan votes between peers — the engine treats them as native PQ votes.
 type QuasarReplicator struct {
 	cfg      QuasarConfig
-	engine   consensus.Engine
+	engine   *consensus.Chain
 	mu       sync.RWMutex
 	handlers []replication.Handler
 	pending  map[consensus.ID]*proposal
@@ -81,15 +81,13 @@ func NewQuasar(ctx context.Context, cfg QuasarConfig) (*QuasarReplicator, error)
 	if cfg.WitnessAfter == 0 {
 		cfg.WitnessAfter = 100 * time.Millisecond
 	}
-	params := consensus.GetConfig(len(cfg.Validators))
 	pqCfg := consensus.DefaultConfig()
-	pqCfg.Alpha = params.AlphaConfidence
-	pqCfg.K = params.K
-	pqCfg.QuantumResistant = true
-	if pqCfg.Alpha < 1 {
+	if n := len(cfg.Validators); n > 1 {
+		pqCfg.Alpha = n/2 + 1
+	} else {
 		pqCfg.Alpha = 1
 	}
-	eng := consensus.NewPQ(pqCfg)
+	eng := consensus.NewChain(pqCfg)
 	if err := eng.Start(ctx); err != nil {
 		return nil, fmt.Errorf("quasar: start engine: %w", err)
 	}

@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/log"
+	"lux.network/log"
 )
 
 // WorkflowExecution identifies a workflow run.

@@ -12,7 +12,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/client"
 	"hanzo.ai/tasks/pkg/sdk/temporal"
 	"hanzo.ai/tasks/pkg/sdk/workflow"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // workerEnv is the worker-owned CoroutineEnv that drives workflow

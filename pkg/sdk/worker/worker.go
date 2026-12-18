@@ -14,7 +14,7 @@
 //	pkg/sdk/temporal  — *Error / RetryPolicy / failure serde
 //
 // Zero go.temporal.io/* imports. Zero google.golang.org/grpc
-// imports. Transport is luxfi/zap; logging is github.com/luxfi/log.
+// imports. Transport is luxfi/zap; logging is lux.network/log.
 //
 // Determinism (Phase-2a: event-sourced replay)
 //
@@ -52,7 +52,7 @@ import (
 	"syscall"
 
 	"hanzo.ai/tasks/pkg/sdk/client"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 	"golang.org/x/time/rate"
 )
 

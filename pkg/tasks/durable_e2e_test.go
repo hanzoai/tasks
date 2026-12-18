@@ -15,7 +15,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/worker"
 	"hanzo.ai/tasks/pkg/sdk/workflow"
 	"hanzo.ai/tasks/pkg/tasks"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // Full-stack Phase-2a tests: server-side activity retry+backoff and

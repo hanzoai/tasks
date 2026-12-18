@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/temporal"
-	"github.com/luxfi/log"
+	"lux.network/log"
 )
 
 // StubEnv is a single-goroutine, in-memory CoroutineEnv implementation

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 )
 
 // NewWorkerTransport returns a typed wrapper over the generic Transport

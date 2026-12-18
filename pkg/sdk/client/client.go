@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/converter"
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 )
 
 // ZAP opcodes owned by this client. 0x0050-0x005F are reserved for the
