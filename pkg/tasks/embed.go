@@ -2031,8 +2031,8 @@ const (
 	opResetWorkflow           uint16 = 0x0068
 	opGetWorkflowHistory      uint16 = 0x0069
 	opCreateSchedule          uint16 = 0x0070
-	opDeleteSchedule          uint16 = 0x0071
-	opListSchedules           uint16 = 0x0072
+	opListSchedules           uint16 = 0x0071
+	opDeleteSchedule          uint16 = 0x0072
 	opPauseSchedule           uint16 = 0x0073
 	opUnpauseSchedule         uint16 = 0x0074
 	opDescribeSchedule        uint16 = 0x0076
