@@ -3,7 +3,7 @@ package client
 import (
 	"encoding/json"
 
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 )
 
 // encodeTestResponseFrame builds the ZAP envelope frame that the

@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"hanzo.ai/tasks/pkg/sdk/client"
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 )
 
 // fakeDispatcher echoes the request body back inside the standard

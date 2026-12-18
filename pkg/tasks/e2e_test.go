@@ -19,7 +19,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/worker"
 	"hanzo.ai/tasks/pkg/sdk/workflow"
 	"hanzo.ai/tasks/pkg/tasks"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // freePort picks an OS-assigned port and closes the listener, returning

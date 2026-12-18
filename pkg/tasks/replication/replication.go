@@ -5,7 +5,7 @@
 // the shard manager calls Propose before committing every mutation and
 // installs Subscribe handlers to apply frames received from peers.
 //
-// The Decision values mirror github.com/luxfi/consensus core/types so
+// The Decision values mirror lux.network/consensus core/types so
 // the quasar driver can pass them through without reshaping.
 package replication
 

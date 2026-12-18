@@ -13,7 +13,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/worker"
 	"hanzo.ai/tasks/pkg/tasks"
 	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // An engine that kept its rows in shard files moves to a shared database: what had

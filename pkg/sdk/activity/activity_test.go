@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/luxfi/log"
+	"lux.network/log"
 )
 
 // newTestScope constructs a Scope with a logger that writes into buf and has

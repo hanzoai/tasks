@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 	"github.com/robfig/cron/v3"
 )
 

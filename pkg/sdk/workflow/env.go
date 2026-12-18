@@ -19,7 +19,7 @@
 // evolve independently.
 //
 // Zero upstream imports. Zero go.temporal.io/*. Zero
-// google.golang.org/grpc. Logging via github.com/luxfi/log.
+// google.golang.org/grpc. Logging via lux.network/log.
 //
 // Determinism (Phase 1)
 //
@@ -42,7 +42,7 @@ import (
 	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/temporal"
-	"github.com/luxfi/log"
+	"lux.network/log"
 )
 
 // CoroutineEnv is the package-private seam between this public

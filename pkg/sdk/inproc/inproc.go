@@ -27,7 +27,7 @@ import (
 	"fmt"
 
 	"hanzo.ai/tasks/pkg/sdk/client"
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 )
 
 // Dispatcher is the subset of *frontend.ZAPHandler that inproc.Transport

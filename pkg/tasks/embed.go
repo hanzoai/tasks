@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 	"hanzo.ai/authz/edge"
 	"hanzo.ai/tasks/pkg/auth"
 	"hanzo.ai/tasks/pkg/sdk/client"

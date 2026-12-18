@@ -24,7 +24,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/worker"
 	"hanzo.ai/tasks/pkg/sdk/workflow"
 	"hanzo.ai/tasks/pkg/tasks"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // gatedGreet / gatedHello — a trivial durable workflow used to prove real durable

@@ -16,7 +16,7 @@ import (
 	"hanzo.ai/tasks/pkg/sdk/workflow"
 	"hanzo.ai/tasks/pkg/tasks"
 	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 )
 
 // Two replicas of one engine, each with real workers, on one database. The tests

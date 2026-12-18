@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/luxfi/log"
+	"lux.network/log"
 )
 
 // Context is the workflow-scoped counterpart to the stdlib
