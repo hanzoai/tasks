@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/client"
 )
@@ -70,5 +71,64 @@ func TestTriggerSchedule_StartsWithActionInput(t *testing.T) {
 	}
 	if !reflect.DeepEqual(wf.Input, []any{"update_mirrors"}) {
 		t.Fatalf("started input = %#v, want [update_mirrors]", wf.Input)
+	}
+}
+
+// scheduleFromSDK decodes interval_ms (matching pkg/sdk/client/schedule.go's
+// ms-on-the-wire contract) so SDK interval schedules are not silently dropped.
+func TestScheduleFromSDK_DecodesIntervalMs(t *testing.T) {
+	sent := map[string]any{
+		"schedule_id": "every-5m",
+		"schedule": client.Schedule{
+			ID: "every-5m",
+			Spec: client.ScheduleSpec{
+				Interval: 5 * time.Minute,
+			},
+			Action: client.ScheduleAction{
+				WorkflowType: "Heartbeat",
+				TaskQueue:    "default",
+			},
+		},
+	}
+	raw, err := json.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatal(err)
+	}
+
+	s := scheduleFromSDK(req, "default")
+	if s.Namespace != "default" {
+		t.Fatalf("namespace = %q, want default", s.Namespace)
+	}
+	if len(s.Spec.Interval) != 1 {
+		t.Fatalf("intervals = %+v, want 1 entry", s.Spec.Interval)
+	}
+	d, err := time.ParseDuration(s.Spec.Interval[0].Interval)
+	if err != nil || d != 5*time.Minute {
+		t.Fatalf("interval = %q (err=%v), want 5m", s.Spec.Interval[0].Interval, err)
+	}
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	next, ok := nextScheduleFire(s, anchor)
+	if !ok || !next.Equal(anchor.Add(5*time.Minute)) {
+		t.Fatalf("nextScheduleFire = (%v, %v), want %v", next, ok, anchor.Add(5*time.Minute))
+	}
+
+	// Explicit legacy spec["interval"] array still decodes alongside interval_ms.
+	bothReq := map[string]any{
+		"schedule_id": "both",
+		"schedule": map[string]any{
+			"spec": map[string]any{
+				"interval":    []any{map[string]any{"interval": "10m"}},
+				"interval_ms": float64(30_000),
+			},
+			"action": map[string]any{"workflow_type": "Heartbeat", "task_queue": "default"},
+		},
+	}
+	both := scheduleFromSDK(bothReq, "default")
+	if len(both.Spec.Interval) != 2 {
+		t.Fatalf("both intervals = %+v, want 2 entries", both.Spec.Interval)
 	}
 }

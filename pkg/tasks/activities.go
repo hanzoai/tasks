@@ -82,8 +82,9 @@ func (e *engine) StartActivity(ns, activityID, runID string, typ TypeRef, taskQu
 // StartActivityWithOptions persists a standalone activity with optional
 // priority and deferred NotBefore scheduling.
 func (e *engine) StartActivityWithOptions(ns string, opts StartActivityOptions) (*StandaloneActivity, error) {
-	if _, ok, _ := e.DescribeNamespace(ns); !ok {
-		return nil, fmt.Errorf("namespace %q not registered", ns)
+	ns = normalizeNamespace(ns)
+	if _, err := e.namespace(ns); err != nil {
+		return nil, err
 	}
 	a, _, err := e.startActivityOnceOpts(ns, opts)
 	return a, err
@@ -464,8 +465,9 @@ func (e *engine) emitReapedEvents(events []storepkg.ActivityReapedEvent, notifyL
 // FOR UPDATE SKIP LOCKED on PostgreSQL and a bounded atomic transaction on
 // SQLite — zero full activity table scans and zero global claim locks.
 func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, error) {
-	if _, ok, _ := e.DescribeNamespace(ns); !ok {
-		return nil, false, fmt.Errorf("namespace %q not registered", ns)
+	ns = normalizeNamespace(ns)
+	if _, err := e.namespace(ns); err != nil {
+		return nil, false, err
 	}
 	a, ok, _, err := e.claimNextActivityOnce(context.Background(), ns, taskQueue, identity, lease)
 	return a, ok, err
@@ -550,14 +552,15 @@ func (e *engine) isSharedWithoutHealthyListen() bool {
 // PostgreSQL LISTEN/NOTIFY) or the exact next-due timestamp (deferred NotBefore
 // or active lease expiry). Idle workers issue ZERO continuous DB queries.
 func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration) (*StandaloneActivity, bool, error) {
+	ns = normalizeNamespace(ns)
 	if wait <= 0 {
 		return e.ClaimNextActivity(ns, taskQueue, identity, lease)
 	}
 	if wait > 60*time.Second {
 		wait = 60 * time.Second
 	}
-	if _, ok, _ := e.DescribeNamespace(ns); !ok {
-		return nil, false, fmt.Errorf("namespace %q not registered", ns)
+	if _, err := e.namespace(ns); err != nil {
+		return nil, false, err
 	}
 
 	e.ensureActivityListener()
@@ -637,6 +640,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 // round-robin last-served order). Returns the owning tenant alongside the
 // claimed activity.
 func (e *engine) ClaimNextActivityFair(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration) (Principal, *StandaloneActivity, bool, error) {
+	ns = normalizeNamespace(ns)
 	if wait > 60*time.Second {
 		wait = 60 * time.Second
 	}
@@ -778,6 +782,7 @@ func (e *engine) reapExpiredLeasesGlobal() error {
 // ListActivities returns standalone activities in ns. cursor is the
 // activityId+runId from the previous page; pageSize<=0 → 100.
 func (e *engine) ListActivities(ns, cursor string, pageSize int) ([]StandaloneActivity, string, error) {
+	ns = normalizeNamespace(ns)
 	if pageSize <= 0 {
 		pageSize = 100
 	}
@@ -816,6 +821,7 @@ func (e *engine) ListActivities(ns, cursor string, pageSize int) ([]StandaloneAc
 
 // DescribeActivity returns the activity record at (ns, activityId, runId).
 func (e *engine) DescribeActivity(ns, activityID, runID string) (*StandaloneActivity, bool, error) {
+	ns = normalizeNamespace(ns)
 	var a StandaloneActivity
 	ok, err := e.store.get(actKey(ns, activityID, runID), &a)
 	if !ok {
@@ -829,6 +835,7 @@ func (e *engine) DescribeActivity(ns, activityID, runID string) (*StandaloneActi
 // event-driven broker delivery (and PostgreSQL NOTIFY across replicas) with zero
 // polling.
 func (e *engine) WaitActivity(ctx context.Context, ns, activityID, runID string) (*StandaloneActivity, error) {
+	ns = normalizeNamespace(ns)
 	subID, ch := e.broker.subscribe()
 	defer e.broker.unsubscribe(subID)
 
@@ -955,6 +962,7 @@ func (e *engine) ReleaseActivity(ns, activityID, runID, reason, identity string,
 
 // ReleaseActivityFenced is ReleaseActivity with explicit lease epoch/token fencing.
 func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity string, delay time.Duration, leaseEpoch int64, leaseToken string) error {
+	ns = normalizeNamespace(ns)
 	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
@@ -1054,6 +1062,7 @@ func (e *engine) FailActivity(ns, activityID, runID, cause, identity string) err
 
 // FailActivityFenced is FailActivity with explicit lease epoch/token fencing.
 func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity string, leaseEpoch int64, leaseToken string) error {
+	ns = normalizeNamespace(ns)
 	var retrying bool
 	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
@@ -1229,6 +1238,7 @@ func (e *engine) HeartbeatActivity(ns, activityID, runID string, details any) er
 
 // HeartbeatActivityFenced is HeartbeatActivity with explicit lease epoch/token fencing.
 func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details any, identity string, leaseEpoch int64, leaseToken string) error {
+	ns = normalizeNamespace(ns)
 	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
@@ -1298,6 +1308,7 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 // the requested order. afterEventID==0 starts from the beginning.
 // pageSize<=0 defaults to 100.
 func (e *engine) GetActivityHistory(ns, activityID, runID string, afterEventID int64, pageSize int, reverse bool) ([]HistoryEvent, int64, error) {
+	ns = normalizeNamespace(ns)
 	if pageSize <= 0 {
 		pageSize = 100
 	}
@@ -1346,6 +1357,7 @@ func actKey(ns, activityID, runID string) string {
 }
 
 func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType, evKind string, attrs map[string]any, resultField, cause string, fence leaseFence) error {
+	ns = normalizeNamespace(ns)
 	updated, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
@@ -1416,6 +1428,7 @@ type DeploymentPatch struct {
 // UpdateDeployment patches metadata on an existing deployment. Name and
 // Versions cannot be updated through this path.
 func (e *engine) UpdateDeployment(ns, name string, p DeploymentPatch) (*Deployment, error) {
+	ns = normalizeNamespace(ns)
 	d, ok, err := e.DescribeDeployment(ns, name)
 	if !ok {
 		return nil, fmt.Errorf("deployment not found")
@@ -1442,6 +1455,7 @@ func (e *engine) UpdateDeployment(ns, name string, p DeploymentPatch) (*Deployme
 // DeleteDeployment removes a deployment. Refuses if any versions exist
 // unless force=true.
 func (e *engine) DeleteDeployment(ns, name string, force bool) error {
+	ns = normalizeNamespace(ns)
 	d, ok, err := e.DescribeDeployment(ns, name)
 	if !ok {
 		return fmt.Errorf("deployment not found")
@@ -1458,6 +1472,7 @@ func (e *engine) DeleteDeployment(ns, name string, force bool) error {
 // CreateVersion appends a new version to an existing deployment. The
 // first version becomes the default. Rejects duplicate buildId.
 func (e *engine) CreateVersion(ns, name, buildId, description, compute, image string, env map[string]string) (*DeploymentVersion, error) {
+	ns = normalizeNamespace(ns)
 	if buildId == "" {
 		return nil, fmt.Errorf("buildId required")
 	}
@@ -1507,6 +1522,7 @@ type DeploymentVersionPatch struct {
 // UpdateVersion patches metadata on a deployment version. buildId is
 // immutable.
 func (e *engine) UpdateVersion(ns, name, buildId string, p DeploymentVersionPatch) (*DeploymentVersion, error) {
+	ns = normalizeNamespace(ns)
 	d, ok, err := e.DescribeDeployment(ns, name)
 	if !ok {
 		return nil, fmt.Errorf("deployment not found")
@@ -1557,6 +1573,7 @@ type VersionValidationResult struct {
 // result is synthetic — wire the worker SDK runtime probes here when
 // they land. The shape is the contract.
 func (e *engine) ValidateVersion(ns, name, buildId string) (*VersionValidationResult, error) {
+	ns = normalizeNamespace(ns)
 	d, ok, err := e.DescribeDeployment(ns, name)
 	if !ok {
 		return nil, fmt.Errorf("deployment not found")
@@ -1574,7 +1591,7 @@ func (e *engine) ValidateVersion(ns, name, buildId string) (*VersionValidationRe
 		latency := int(time.Since(start) / time.Millisecond)
 		return &VersionValidationResult{
 			NetworkOk:         true,
-			WorkerRegistered:  len(e.workers.List(ns)) > 0,
+			WorkerRegistered:  len(e.workers.ListForOrg(e.principal.Org, ns)) > 0,
 			HeartbeatReceived: false, // requires worker SDK runtime
 			LatencyMs:         latency,
 			Errors:            []string{},

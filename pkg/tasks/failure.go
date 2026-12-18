@@ -319,6 +319,7 @@ func (e *engine) clearFailure(id failureIdentity) {
 // task queue, originating schedule, how many consecutive failures, since when,
 // the last error, and a run to go read.
 func (e *engine) FailureStreaks(ns string) ([]FailureStreak, error) {
+	ns = normalizeNamespace(ns)
 	rows, err := listInto[FailureStreak](e.store, fmt.Sprintf("fail/%s/", ns))
 	if err != nil {
 		return nil, err

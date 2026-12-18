@@ -15,6 +15,7 @@ import (
 // Idempotent on requestID: a second call with the same (ns, id, reqID)
 // returns the prior execution without firing again.
 func (e *engine) TriggerSchedule(ns, id, requestID string) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	s, ok, err := e.DescribeSchedule(ns, id)
 	if !ok {
 		return nil, fmt.Errorf("schedule not found")
@@ -115,6 +116,7 @@ func standaloneActivityExecution(a *StandaloneActivity) *WorkflowExecution {
 // Not a delete+recreate: ScheduleId, Namespace, Info.CreateTime, and
 // Info.ActionCount are preserved.
 func (e *engine) UpdateSchedule(ns, id string, in Schedule) (*Schedule, error) {
+	ns = normalizeNamespace(ns)
 	if _, ok, err := e.DescribeSchedule(ns, id); !ok {
 		return nil, fmt.Errorf("schedule not found")
 	} else if err != nil {
@@ -143,6 +145,7 @@ func (e *engine) UpdateSchedule(ns, id string, in Schedule) (*Schedule, error) {
 // ScheduleMatchingTimes returns the next firing times in [from, to].
 // Pure compute against the spec; touches no storage.
 func (e *engine) ScheduleMatchingTimes(ns, id string, from, to time.Time) ([]time.Time, error) {
+	ns = normalizeNamespace(ns)
 	s, ok, err := e.DescribeSchedule(ns, id)
 	if !ok {
 		return nil, fmt.Errorf("schedule not found")
@@ -170,6 +173,7 @@ func (e *engine) ScheduleMatchingTimes(ns, id string, from, to time.Time) ([]tim
 // series. Rejected if buildId is not present in the series. Idempotent
 // when buildId already matches the default.
 func (e *engine) SetCurrentDeploymentVersion(ns, name, buildId string) (*Deployment, error) {
+	ns = normalizeNamespace(ns)
 	if buildId == "" {
 		return nil, fmt.Errorf("buildId required")
 	}
@@ -207,6 +211,7 @@ func (e *engine) SetCurrentDeploymentVersion(ns, name, buildId string) (*Deploym
 // DeleteDeploymentVersion removes a single buildId from the deployment
 // series. The current/default cannot be deleted; flip default first.
 func (e *engine) DeleteDeploymentVersion(ns, name, buildId string) (*Deployment, error) {
+	ns = normalizeNamespace(ns)
 	var d Deployment
 	ok, err := e.store.get(fmt.Sprintf("dp/%s/%s", ns, name), &d)
 	if !ok {
@@ -255,6 +260,7 @@ func (e *engine) QueryArchival(_, _, _ string) (map[string]any, error) {
 // in storage; once continueAsNew lands the result will include the
 // linkage chain.
 func (e *engine) ListWorkflowChain(ns, workflowId string) ([]WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	rows, err := listInto[WorkflowExecution](e.store, fmt.Sprintf("wf/%s/%s/", ns, workflowId))
 	if err != nil {
 		return nil, err
@@ -266,8 +272,9 @@ func (e *engine) ListWorkflowChain(ns, workflowId string) ([]WorkflowExecution, 
 // RevokeIdentity removes (ns, email) from the identity table.
 // Inverse of GrantIdentity. No-op if missing.
 func (e *engine) RevokeIdentity(ns, email string) error {
-	if ns == "" || email == "" {
-		return fmt.Errorf("namespace + email required")
+	ns = normalizeNamespace(ns)
+	if email == "" {
+		return fmt.Errorf("email required")
 	}
 	return e.store.del(fmt.Sprintf("id/%s/%s", ns, email))
 }
@@ -275,8 +282,9 @@ func (e *engine) RevokeIdentity(ns, email string) error {
 // DeleteNexusEndpoint removes a Nexus endpoint by name. Inverse of
 // CreateNexusEndpoint.
 func (e *engine) DeleteNexusEndpoint(ns, name string) error {
-	if ns == "" || name == "" {
-		return fmt.Errorf("namespace + name required")
+	ns = normalizeNamespace(ns)
+	if name == "" {
+		return fmt.Errorf("name required")
 	}
 	return e.store.del(fmt.Sprintf("nx/%s/%s", ns, name))
 }
@@ -284,6 +292,12 @@ func (e *engine) DeleteNexusEndpoint(ns, name string) error {
 // RemoveSearchAttribute deletes a search attribute. Inverse of
 // AddSearchAttribute.
 func (e *engine) RemoveSearchAttribute(ns, name string) error {
+	if ns == "" || ns == defaultNamespace {
+		ns = defaultNamespace
+		if _, err := e.namespace(ns); err != nil {
+			return err
+		}
+	}
 	if _, ok, _ := e.DescribeNamespace(ns); !ok {
 		return fmt.Errorf("namespace %q not registered", ns)
 	}
@@ -318,6 +332,7 @@ func (e *engine) DeprecateNamespace(name string) (*Namespace, error) {
 type Worker struct {
 	Identity      string `json:"identity"`
 	Namespace     string `json:"namespace"`
+	Org           string `json:"org,omitempty"`
 	TaskQueue     string `json:"taskQueue,omitempty"`
 	SDKName       string `json:"sdkName,omitempty"`
 	SDKVersion    string `json:"sdkVersion,omitempty"`
@@ -325,27 +340,34 @@ type Worker struct {
 	FirstSeen     string `json:"firstSeen,omitempty"`
 }
 
+type workerKey struct {
+	org string
+	ns  string
+}
+
 type workerRegistry struct {
 	mu sync.RWMutex
-	by map[string]map[string]*Worker // ns → identity → worker
+	by map[workerKey]map[string]*Worker // (org, ns) → identity → worker
 }
 
 func newWorkerRegistry() *workerRegistry {
-	return &workerRegistry{by: map[string]map[string]*Worker{}}
+	return &workerRegistry{by: map[workerKey]map[string]*Worker{}}
 }
 
 // Register upserts the worker identity. First call records FirstSeen,
-// every call refreshes LastHeartbeat.
+// every call refreshes LastHeartbeat. Empty Namespace defaults to "default".
 func (r *workerRegistry) Register(w Worker) *Worker {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if w.Namespace == "" || w.Identity == "" {
+	if w.Identity == "" {
 		return nil
 	}
-	bucket, ok := r.by[w.Namespace]
+	w.Namespace = normalizeNamespace(w.Namespace)
+	key := workerKey{org: w.Org, ns: w.Namespace}
+	bucket, ok := r.by[key]
 	if !ok {
 		bucket = map[string]*Worker{}
-		r.by[w.Namespace] = bucket
+		r.by[key] = bucket
 	}
 	now := nowRFC3339()
 	if cur, ok := bucket[w.Identity]; ok {
@@ -367,11 +389,16 @@ func (r *workerRegistry) Register(w Worker) *Worker {
 	return &w
 }
 
-// Get returns the registered worker, false if unknown.
+// Get returns the registered worker in the root org, false if unknown.
 func (r *workerRegistry) Get(ns, identity string) (*Worker, bool) {
+	return r.GetForOrg("", ns, identity)
+}
+
+// GetForOrg returns the registered worker scoped to (org, ns), false if unknown.
+func (r *workerRegistry) GetForOrg(org, ns, identity string) (*Worker, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	bucket, ok := r.by[ns]
+	bucket, ok := r.by[workerKey{org: org, ns: normalizeNamespace(ns)}]
 	if !ok {
 		return nil, false
 	}
@@ -379,11 +406,16 @@ func (r *workerRegistry) Get(ns, identity string) (*Worker, bool) {
 	return w, ok
 }
 
-// List returns every registered worker in ns.
+// List returns every registered worker in the root org for ns.
 func (r *workerRegistry) List(ns string) []Worker {
+	return r.ListForOrg("", ns)
+}
+
+// ListForOrg returns every registered worker scoped to (org, ns).
+func (r *workerRegistry) ListForOrg(org, ns string) []Worker {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	bucket, ok := r.by[ns]
+	bucket, ok := r.by[workerKey{org: org, ns: normalizeNamespace(ns)}]
 	if !ok {
 		return []Worker{}
 	}

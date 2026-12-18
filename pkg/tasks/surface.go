@@ -51,13 +51,34 @@ func (e *Embedded) Surface() *zip.App {
 	app.Raw(http.MethodGet, root+"/settings", handle(e, func(rq call, _ *engine) answer { return settings(rq) }))
 	app.Raw(http.MethodGet, root+"/namespaces", handle(e, namespaces))
 	app.Raw(http.MethodPost, root+"/namespaces", handle(e, namespaces))
-	app.Raw(http.MethodGet, root+"/nexus", handle(e, endpoints))
 	app.Raw(http.MethodGet, root+"/cluster", alone(e.clusterStatus))
 	app.Raw(http.MethodGet, root+"/cluster/health", alone(e.clusterHealth))
+	app.Raw(http.MethodPost, root+"/migrate", func(c *zip.Ctx) error {
+		return e.migrate(taken(c), defaultNamespace).send(c)
+	})
 	app.Raw(http.MethodPost, root+"/mcp", alone(e.mcp))
 	app.Raw(http.MethodGet, root+"/events", e.tail)
 
-	// One namespace, and the migration of one namespace.
+	// Primary flat org-scoped resource routes: /v1/tasks/{workflows,schedules,...}
+	// Orgs are the top-level tenant (via auth.OrgID); internal namespace resolves
+	// to "default" so public URLs never require a /namespaces/:ns segment.
+	for _, r := range contents {
+		kind, below, _ := strings.Cut(r.path, "/")
+		var rest []string
+		if below != "" {
+			rest = strings.Split(below, "/")
+		}
+		on(app, r.method, root+"/"+r.path, func(c *zip.Ctx) error {
+			rq := taken(c)
+			sub := segments(c, rest)
+			if a, ok := grammar(defaultNamespace, sub); !ok {
+				return a.send(c)
+			}
+			return resource(rq, e.engine.As(Org(auth.OrgID(rq.ctx))), defaultNamespace, kind, sub).send(c)
+		})
+	}
+
+	// Passive backward-compatibility aliases: /v1/tasks/namespaces/:ns[/...].
 	app.Raw(http.MethodGet, root+"/namespaces/:ns", named(e, namespace))
 	app.Raw(http.MethodDelete, root+"/namespaces/:ns", named(e, namespace))
 	app.Raw(http.MethodPost, root+"/namespaces/:ns/migrate", func(c *zip.Ctx) error {
@@ -68,7 +89,6 @@ func (e *Embedded) Surface() *zip.App {
 		return e.migrate(taken(c), ns).send(c)
 	})
 
-	// Everything a namespace contains.
 	for _, r := range contents {
 		kind, below, _ := strings.Cut(r.path, "/")
 		var rest []string

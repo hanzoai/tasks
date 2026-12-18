@@ -148,6 +148,17 @@ func newRunId() string {
 
 // ── namespaces ──────────────────────────────────────────────────────
 
+// defaultNamespace is the internal namespace used when callers omit a namespace
+// (orgs are the top-level tenant; namespaces are an optional internal partition).
+const defaultNamespace = "default"
+
+func normalizeNamespace(ns string) string {
+	if ns == "" {
+		return defaultNamespace
+	}
+	return ns
+}
+
 func (e *engine) RegisterNamespace(ns Namespace) error {
 	if ns.NamespaceInfo.Name == "" {
 		return fmt.Errorf("namespace name required")
@@ -246,6 +257,7 @@ func (e *engine) startWorkflowFull(ns, workflowId, runId string, typ TypeRef, ta
 // run. It did not when requestID had already started one, or the conflict policy
 // handed back the run that was there.
 func (e *engine) startWorkflowOnce(ns, workflowId, runId string, typ TypeRef, taskQueue string, input any, requestID string, searchAttrs map[string]any, memo any, conflictPolicy string) (*WorkflowExecution, bool, error) {
+	ns = normalizeNamespace(ns)
 	if _, err := e.namespace(ns); err != nil {
 		return nil, false, err
 	}
@@ -377,6 +389,7 @@ func (e *engine) lookupIdempotency(ns, workflowID, requestID string) (string, bo
 }
 
 func (e *engine) DescribeWorkflow(ns, workflowId, runId string) (*WorkflowExecution, bool, error) {
+	ns = normalizeNamespace(ns)
 	if runId != "" {
 		var wf WorkflowExecution
 		ok, err := e.store.get(fmt.Sprintf("wf/%s/%s/%s", ns, workflowId, runId), &wf)
@@ -425,6 +438,7 @@ func moreCurrentRun(a, b WorkflowExecution) bool {
 }
 
 func (e *engine) ListWorkflows(ns string) ([]WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[WorkflowExecution](e.store, fmt.Sprintf("wf/%s/", ns))
 }
 
@@ -519,6 +533,7 @@ func (e *engine) lockedRun(ns, workflowId, runId string) (string, func()) {
 // is auto-acked synchronously to CANCELED so the API converges in
 // the absence of a cooperating worker.
 func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identity string) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	runId, unlock := e.lockedRun(ns, workflowId, runId)
 	defer unlock()
 	wf, ok, err := e.DescribeWorkflow(ns, workflowId, runId)
@@ -579,6 +594,7 @@ func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identit
 // against terminal states; called from the cancel sweeper. The respond-workflow-task
 // ack path holds the run's lock already and calls ackCanceled.
 func (e *engine) AckCanceled(ns, workflowID, runID, reason, identity string) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	runID, unlock := e.lockedRun(ns, workflowID, runID)
 	defer unlock()
 	return e.ackCanceled(ns, workflowID, runID, reason, identity)
@@ -645,6 +661,7 @@ func (e *engine) TerminateWorkflow(ns, workflowId, runId string) (*WorkflowExecu
 }
 
 func (e *engine) TerminateWorkflowWithReason(ns, workflowId, runId, reason, identity string) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	runId, unlock := e.lockedRun(ns, workflowId, runId)
 	defer unlock()
 	return e.terminalTransition(ns, workflowId, runId, "WORKFLOW_EXECUTION_STATUS_TERMINATED", "workflow.terminated", "WORKFLOW_EXECUTION_TERMINATED", map[string]any{
@@ -658,6 +675,7 @@ func (e *engine) SignalWorkflow(ns, workflowId, runId, name string, payload any)
 }
 
 func (e *engine) signalWorkflow(ns, workflowId, runId, name string, payload any, identity string) error {
+	ns = normalizeNamespace(ns)
 	wf, ok, err := e.DescribeWorkflow(ns, workflowId, runId)
 	if !ok || err != nil {
 		return fmt.Errorf("workflow not found")
@@ -707,6 +725,7 @@ func (e *engine) SignalWithStartWorkflow(ns, workflowId, runId string, typ TypeR
 // USE_EXISTING semantics: a live run under workflowId is signalled, never
 // duplicated.
 func (e *engine) signalWithStartFull(ns, workflowId, runId string, typ TypeRef, taskQueue string, input any, signalName string, signalPayload any, requestID string, searchAttrs map[string]any, memo any) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	if existing, ok, _ := e.DescribeWorkflow(ns, workflowId, ""); ok && !isTerminal(existing.Status) {
 		if err := e.SignalWorkflow(ns, existing.Execution.WorkflowId, existing.Execution.RunId, signalName, signalPayload); err != nil {
 			return nil, err
@@ -758,6 +777,7 @@ func (e *engine) appendHistory(ns, workflowID, runID, eventType string, attrs ma
 // the requested order. afterEventID==0 starts from the beginning.
 // pageSize<=0 defaults to 100.
 func (e *engine) GetWorkflowHistory(ns, workflowID, runID string, afterEventID int64, pageSize int, reverse bool) ([]HistoryEvent, int64, error) {
+	ns = normalizeNamespace(ns)
 	if pageSize <= 0 {
 		pageSize = 100
 	}
@@ -810,6 +830,7 @@ func (e *engine) QueryWorkflow(ns, workflowID, runID, queryType string, args any
 }
 
 func (e *engine) QueryWorkflowCtx(ctx context.Context, ns, workflowID, runID, queryType string, args any) (any, error) {
+	ns = normalizeNamespace(ns)
 	wf, ok, err := e.DescribeWorkflow(ns, workflowID, runID)
 	if !ok {
 		return nil, fmt.Errorf("workflow not found")
@@ -869,6 +890,7 @@ func (e *engine) QueryWorkflowCtx(ctx context.Context, ns, workflowID, runID, qu
 // run starting from a synthetic START event and the truncated history,
 // and links the runs via wf.ResetPoints (stored as a memo key).
 func (e *engine) ResetWorkflow(ns, workflowID, runID string, eventID int64, reason, identity string) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	runID, unlockSrc := e.lockedRun(ns, workflowID, runID)
 	defer unlockSrc()
 	src, ok, err := e.DescribeWorkflow(ns, workflowID, runID)
@@ -967,6 +989,7 @@ func (e *engine) ResetWorkflow(ns, workflowID, runID string, eventID int64, reas
 //
 // Empty query → no predicates → all rows match.
 func (e *engine) ListWorkflowExecutions(ns, query string) ([]WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	rows, err := e.ListWorkflows(ns)
 	if err != nil {
 		return nil, err
@@ -1404,8 +1427,9 @@ func (e *engine) CreateSchedule(s Schedule) error {
 	if s.ScheduleId == "" {
 		return fmt.Errorf("scheduleId required")
 	}
-	if s.Namespace == "" {
-		return fmt.Errorf("namespace required")
+	s.Namespace = normalizeNamespace(s.Namespace)
+	if _, err := e.namespace(s.Namespace); err != nil {
+		return err
 	}
 	s.Info.CreateTime = nowRFC3339()
 	if next, ok := nextScheduleFire(s, time.Now().UTC()); ok {
@@ -1420,6 +1444,7 @@ func (e *engine) CreateSchedule(s Schedule) error {
 }
 
 func (e *engine) DescribeSchedule(ns, id string) (*Schedule, bool, error) {
+	ns = normalizeNamespace(ns)
 	var s Schedule
 	ok, err := e.store.get(fmt.Sprintf("sc/%s/%s", ns, id), &s)
 	if !ok {
@@ -1429,10 +1454,12 @@ func (e *engine) DescribeSchedule(ns, id string) (*Schedule, bool, error) {
 }
 
 func (e *engine) ListSchedules(ns string) ([]Schedule, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[Schedule](e.store, fmt.Sprintf("sc/%s/", ns))
 }
 
 func (e *engine) DeleteSchedule(ns, id string) error {
+	ns = normalizeNamespace(ns)
 	// Drop the failure throttle with the row it belongs to. A schedule
 	// deleted while broken never fires again, so nothing else would ever
 	// clear its counter.
@@ -1445,6 +1472,7 @@ func (e *engine) DeleteSchedule(ns, id string) error {
 }
 
 func (e *engine) PauseSchedule(ns, id string, paused bool, note string) error {
+	ns = normalizeNamespace(ns)
 	if _, ok, err := e.DescribeSchedule(ns, id); !ok || err != nil {
 		return fmt.Errorf("schedule not found")
 	}
@@ -1474,6 +1502,7 @@ var reservedSearchAttrNames = map[string]bool{
 }
 
 func (e *engine) AddSearchAttribute(ns string, sa SearchAttribute) error {
+	ns = normalizeNamespace(ns)
 	if _, err := e.namespace(ns); err != nil {
 		return err
 	}
@@ -1495,6 +1524,7 @@ func (e *engine) AddSearchAttribute(ns string, sa SearchAttribute) error {
 }
 
 func (e *engine) ListSearchAttributes(ns string) ([]SearchAttribute, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[SearchAttribute](e.store, fmt.Sprintf("sa/%s/", ns))
 }
 
@@ -1514,6 +1544,16 @@ type NamespaceMetadataPatch struct {
 }
 
 func (e *engine) UpdateNamespaceMetadata(name string, p NamespaceMetadataPatch) (*Namespace, error) {
+	if name == "" {
+		name = defaultNamespace
+		if _, err := e.namespace(name); err != nil {
+			return nil, err
+		}
+	} else if name == defaultNamespace {
+		if _, err := e.namespace(name); err != nil {
+			return nil, err
+		}
+	}
 	n, ok, err := e.DescribeNamespace(name)
 	if !ok {
 		return nil, fmt.Errorf("namespace %q not registered", name)
@@ -1554,6 +1594,7 @@ func (e *engine) UpdateNamespaceMetadata(name string, p NamespaceMetadataPatch) 
 // ── workflow user metadata ──────────────────────────────────────────
 
 func (e *engine) UpdateWorkflowMetadata(ns, workflowID, runID string, m WorkflowUserMetadata) (*WorkflowExecution, error) {
+	ns = normalizeNamespace(ns)
 	runID, unlock := e.lockedRun(ns, workflowID, runID)
 	defer unlock()
 	wf, ok, err := e.DescribeWorkflow(ns, workflowID, runID)
@@ -1586,6 +1627,10 @@ func (e *engine) UpdateWorkflowMetadata(ns, workflowID, runID string, m Workflow
 // ── batches ─────────────────────────────────────────────────────────
 
 func (e *engine) StartBatch(b BatchOperation) (*BatchOperation, error) {
+	b.Namespace = normalizeNamespace(b.Namespace)
+	if _, err := e.namespace(b.Namespace); err != nil {
+		return nil, err
+	}
 	if b.BatchId == "" {
 		b.BatchId = "batch-" + newRunId()[:12]
 	}
@@ -1598,6 +1643,7 @@ func (e *engine) StartBatch(b BatchOperation) (*BatchOperation, error) {
 }
 
 func (e *engine) DescribeBatch(ns, id string) (*BatchOperation, bool, error) {
+	ns = normalizeNamespace(ns)
 	var b BatchOperation
 	ok, err := e.store.get(fmt.Sprintf("bt/%s/%s", ns, id), &b)
 	if !ok {
@@ -1607,6 +1653,7 @@ func (e *engine) DescribeBatch(ns, id string) (*BatchOperation, bool, error) {
 }
 
 func (e *engine) ListBatches(ns string) ([]BatchOperation, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[BatchOperation](e.store, fmt.Sprintf("bt/%s/", ns))
 }
 
@@ -1614,6 +1661,7 @@ func (e *engine) ListBatches(ns string) ([]BatchOperation, error) {
 // event to the namespace's batch event log. Idempotent: if the batch is
 // already terminated, returns the existing record without re-emitting.
 func (e *engine) TerminateBatch(ns, batchID, reason, identity string) (*BatchOperation, error) {
+	ns = normalizeNamespace(ns)
 	b, ok, err := e.DescribeBatch(ns, batchID)
 	if !ok {
 		return nil, fmt.Errorf("batch not found")
@@ -1647,6 +1695,10 @@ func (e *engine) TerminateBatch(ns, batchID, reason, identity string) (*BatchOpe
 // error if the name already exists in the namespace. Caller must check
 // for "already exists" substring to map to HTTP 409.
 func (e *engine) CreateDeployment(ns, name, description, ownerEmail, defaultCompute string) (*Deployment, error) {
+	ns = normalizeNamespace(ns)
+	if _, err := e.namespace(ns); err != nil {
+		return nil, err
+	}
 	if name == "" {
 		return nil, fmt.Errorf("name required")
 	}
@@ -1671,11 +1723,13 @@ func (e *engine) CreateDeployment(ns, name, description, ownerEmail, defaultComp
 }
 
 func (e *engine) ListDeployments(ns string) ([]Deployment, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[Deployment](e.store, fmt.Sprintf("dp/%s/", ns))
 }
 
 // DescribeDeployment returns a single deployment by name.
 func (e *engine) DescribeDeployment(ns, name string) (*Deployment, bool, error) {
+	ns = normalizeNamespace(ns)
 	var d Deployment
 	ok, err := e.store.get(fmt.Sprintf("dp/%s/%s", ns, name), &d)
 	if !ok {
@@ -1690,11 +1744,16 @@ func (e *engine) CreateNexusEndpoint(n NexusEndpoint) error {
 	if n.Name == "" {
 		return fmt.Errorf("nexus endpoint name required")
 	}
+	n.Namespace = normalizeNamespace(n.Namespace)
+	if _, err := e.namespace(n.Namespace); err != nil {
+		return err
+	}
 	n.CreateTime = nowRFC3339()
 	return e.store.put(fmt.Sprintf("nx/%s/%s", n.Namespace, n.Name), n)
 }
 
 func (e *engine) ListNexusEndpoints(ns string) ([]NexusEndpoint, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[NexusEndpoint](e.store, fmt.Sprintf("nx/%s/", ns))
 }
 
@@ -1707,14 +1766,19 @@ func (e *engine) ListAllNexusEndpoints() ([]NexusEndpoint, error) {
 // ── identities ──────────────────────────────────────────────────────
 
 func (e *engine) GrantIdentity(i Identity) error {
-	if i.Email == "" || i.Namespace == "" {
-		return fmt.Errorf("email + namespace required")
+	if i.Email == "" {
+		return fmt.Errorf("email required")
+	}
+	i.Namespace = normalizeNamespace(i.Namespace)
+	if _, err := e.namespace(i.Namespace); err != nil {
+		return err
 	}
 	i.GrantTime = nowRFC3339()
 	return e.store.put(fmt.Sprintf("id/%s/%s", i.Namespace, i.Email), i)
 }
 
 func (e *engine) ListIdentities(ns string) ([]Identity, error) {
+	ns = normalizeNamespace(ns)
 	return listInto[Identity](e.store, fmt.Sprintf("id/%s/", ns))
 }
 
@@ -2049,6 +2113,7 @@ func scheduledWorkflowID(p Principal, s Schedule, tick string) string {
 // replicas that touch one schedule (a fire, a pause, an edit, a trigger) each change
 // the row as the last left it. A schedule deleted meanwhile is left deleted.
 func (e *engine) editSchedule(ns, id string, fn func(*Schedule)) error {
+	ns = normalizeNamespace(ns)
 	unlock := e.cl.lock(e.principal.String() + "|schedule|" + ns + "|" + id)
 	defer unlock()
 	cur, ok, err := e.DescribeSchedule(ns, id)

@@ -76,7 +76,17 @@ func mcpTools() []map[string]any {
 	obj := func(desc string) map[string]any {
 		return map[string]any{"type": "object", "description": desc, "additionalProperties": true}
 	}
+	nsProp := func() map[string]any {
+		return map[string]any{
+			"type":        "string",
+			"description": "Namespace name; optional, defaults to \"default\".",
+			"default":     defaultNamespace,
+		}
+	}
 	tool := func(name, desc string, props map[string]any, required ...string) map[string]any {
+		if required == nil {
+			required = []string{}
+		}
 		return map[string]any{
 			"name":        name,
 			"description": desc,
@@ -90,57 +100,57 @@ func mcpTools() []map[string]any {
 	return []map[string]any{
 		tool("list_namespaces", "List every registered namespace.", map[string]any{}),
 		tool("describe_namespace", "Describe a namespace by name.", map[string]any{
-			"name": str("Namespace name."),
-		}, "name"),
-		tool("list_workflows", "List workflow executions in a namespace.", map[string]any{
-			"namespace": str("Namespace name."),
-		}, "namespace"),
+			"name": str("Namespace name; defaults to \"default\"."),
+		}),
+		tool("list_workflows", "List workflow executions in the caller's org.", map[string]any{
+			"namespace": nsProp(),
+		}),
 		tool("describe_workflow", "Describe a workflow execution.", map[string]any{
-			"namespace":   str("Namespace name."),
+			"namespace":   nsProp(),
 			"workflow_id": str("Workflow ID."),
 			"run_id":      str("Run ID; if empty, latest run is used."),
-		}, "namespace", "workflow_id"),
+		}, "workflow_id"),
 		tool("start_workflow", "Start a new workflow execution.", map[string]any{
-			"namespace":     str("Namespace name."),
+			"namespace":     nsProp(),
 			"workflow_id":   str("Workflow ID; if empty, server generates one."),
 			"workflow_type": str("Workflow type (Go function name or registered name)."),
 			"task_queue":    str("Task queue name; defaults to \"default\"."),
 			"input":         obj("Workflow input — arbitrary JSON."),
-		}, "namespace", "workflow_type"),
+		}, "workflow_type"),
 		tool("signal_workflow", "Send a signal to a running workflow.", map[string]any{
-			"namespace":   str("Namespace name."),
+			"namespace":   nsProp(),
 			"workflow_id": str("Workflow ID."),
 			"run_id":      str("Run ID; empty for latest."),
 			"signal_name": str("Signal name."),
 			"input":       obj("Signal payload — arbitrary JSON."),
-		}, "namespace", "workflow_id", "signal_name"),
+		}, "workflow_id", "signal_name"),
 		tool("cancel_workflow", "Cancel a running workflow.", map[string]any{
-			"namespace":   str("Namespace name."),
+			"namespace":   nsProp(),
 			"workflow_id": str("Workflow ID."),
 			"run_id":      str("Run ID; empty for latest."),
-		}, "namespace", "workflow_id"),
+		}, "workflow_id"),
 		tool("terminate_workflow", "Terminate a running workflow with prejudice.", map[string]any{
-			"namespace":   str("Namespace name."),
+			"namespace":   nsProp(),
 			"workflow_id": str("Workflow ID."),
 			"run_id":      str("Run ID; empty for latest."),
-		}, "namespace", "workflow_id"),
-		tool("list_schedules", "List schedules in a namespace.", map[string]any{
-			"namespace": str("Namespace name."),
-		}, "namespace"),
+		}, "workflow_id"),
+		tool("list_schedules", "List schedules in the caller's org.", map[string]any{
+			"namespace": nsProp(),
+		}),
 		tool("create_schedule", "Create a cron-or-interval schedule.", map[string]any{
-			"namespace":     str("Namespace name."),
+			"namespace":     nsProp(),
 			"schedule_id":   str("Schedule ID."),
 			"cron":          str("Cron expression, e.g. \"0 3 * * *\"."),
 			"workflow_type": str("Workflow type to start on each tick."),
 			"activity_type": str("Standalone activity type to enqueue on each tick (for pull-claimed linked machines)."),
 			"task_queue":    str("Task queue."),
 			"input":         obj("Optional action input payload — arbitrary JSON."),
-		}, "namespace", "schedule_id"),
+		}, "schedule_id"),
 		tool("pause_schedule", "Pause or unpause a schedule.", map[string]any{
-			"namespace":   str("Namespace name."),
+			"namespace":   nsProp(),
 			"schedule_id": str("Schedule ID."),
 			"paused":      map[string]any{"type": "boolean", "description": "true to pause, false to resume."},
-		}, "namespace", "schedule_id", "paused"),
+		}, "schedule_id", "paused"),
 	}
 }
 
@@ -172,6 +182,8 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 		return mcpError(req.ID, code, msg)
 	}
 
+	ns := normalizeNamespace(str("namespace"))
+
 	switch p.Name {
 	case "list_namespaces":
 		rows, err := en.ListNamespaces()
@@ -180,7 +192,7 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 		}
 		return emit(map[string]any{"namespaces": rows})
 	case "describe_namespace":
-		n, ok, err := en.DescribeNamespace(str("name"))
+		n, ok, err := en.DescribeNamespace(normalizeNamespace(str("name")))
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
@@ -189,13 +201,13 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 		}
 		return emit(n)
 	case "list_workflows":
-		rows, err := en.ListWorkflows(str("namespace"))
+		rows, err := en.ListWorkflows(ns)
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(map[string]any{"executions": rows})
 	case "describe_workflow":
-		wf, ok, err := en.DescribeWorkflow(str("namespace"), str("workflow_id"), str("run_id"))
+		wf, ok, err := en.DescribeWorkflow(ns, str("workflow_id"), str("run_id"))
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
@@ -205,30 +217,30 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 		return emit(wf)
 	case "start_workflow":
 		typ := TypeRef{Name: str("workflow_type")}
-		wf, err := en.StartWorkflow(str("namespace"), str("workflow_id"), str("run_id"), typ, str("task_queue"), a["input"])
+		wf, err := en.StartWorkflow(ns, str("workflow_id"), str("run_id"), typ, str("task_queue"), a["input"])
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(wf)
 	case "signal_workflow":
-		if err := en.SignalWorkflow(str("namespace"), str("workflow_id"), str("run_id"), str("signal_name"), a["input"]); err != nil {
+		if err := en.SignalWorkflow(ns, str("workflow_id"), str("run_id"), str("signal_name"), a["input"]); err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(map[string]string{"status": "signaled"})
 	case "cancel_workflow":
-		wf, err := en.CancelWorkflow(str("namespace"), str("workflow_id"), str("run_id"))
+		wf, err := en.CancelWorkflow(ns, str("workflow_id"), str("run_id"))
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(wf)
 	case "terminate_workflow":
-		wf, err := en.TerminateWorkflow(str("namespace"), str("workflow_id"), str("run_id"))
+		wf, err := en.TerminateWorkflow(ns, str("workflow_id"), str("run_id"))
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(wf)
 	case "list_schedules":
-		rows, err := en.ListSchedules(str("namespace"))
+		rows, err := en.ListSchedules(ns)
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
@@ -236,7 +248,7 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 	case "create_schedule":
 		s := Schedule{
 			ScheduleId: str("schedule_id"),
-			Namespace:  str("namespace"),
+			Namespace:  ns,
 			Spec:       ScheduleSpec{CronString: []string{str("cron")}},
 			Action: ScheduleAction{
 				WorkflowType: TypeRef{Name: str("workflow_type")},
@@ -251,7 +263,7 @@ func (e *Embedded) mcpToolCall(rq call, req mcpRequest) answer {
 		return emit(s)
 	case "pause_schedule":
 		paused, _ := a["paused"].(bool)
-		if err := en.PauseSchedule(str("namespace"), str("schedule_id"), paused, ""); err != nil {
+		if err := en.PauseSchedule(ns, str("schedule_id"), paused, ""); err != nil {
 			return fail(-32000, err.Error())
 		}
 		return emit(map[string]any{"paused": paused})

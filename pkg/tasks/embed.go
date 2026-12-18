@@ -498,15 +498,31 @@ func (e *Embedded) View(p Principal) View { return View{en: e.engine.As(p)} }
 func (v View) RegisterNamespace(ns Namespace) error { return v.en.RegisterNamespace(ns) }
 
 // CreateSchedule upserts a schedule (store-keyed by namespace+id).
+// An empty Namespace defaults to "default".
 func (v View) CreateSchedule(s Schedule) error { return v.en.CreateSchedule(s) }
 
-// DeleteSchedule removes a schedule.
+// UpdateSchedule replaces spec/action/state on an existing schedule in ns (default "default").
+func (v View) UpdateSchedule(ns, id string, in Schedule) (*Schedule, error) {
+	return v.en.UpdateSchedule(ns, id, in)
+}
+
+// DeleteSchedule removes a schedule in ns (default "default").
 func (v View) DeleteSchedule(ns, id string) error { return v.en.DeleteSchedule(ns, id) }
 
-// ListSchedules returns every schedule in ns.
+// PauseSchedule pauses a schedule in ns (default "default") with an optional note.
+func (v View) PauseSchedule(ns, id, note string) error {
+	return v.en.PauseSchedule(ns, id, true, note)
+}
+
+// UnpauseSchedule resumes a paused schedule in ns (default "default").
+func (v View) UnpauseSchedule(ns, id string) error {
+	return v.en.PauseSchedule(ns, id, false, "")
+}
+
+// ListSchedules returns every schedule in ns (default "default").
 func (v View) ListSchedules(ns string) ([]Schedule, error) { return v.en.ListSchedules(ns) }
 
-// DescribeSchedule loads one schedule; ok=false when absent.
+// DescribeSchedule loads one schedule in ns (default "default"); ok=false when absent.
 func (v View) DescribeSchedule(ns, id string) (*Schedule, bool, error) {
 	return v.en.DescribeSchedule(ns, id)
 }
@@ -514,6 +530,54 @@ func (v View) DescribeSchedule(ns, id string) (*Schedule, bool, error) {
 // TriggerSchedule fires the schedule's action immediately (manual run).
 func (v View) TriggerSchedule(ns, id, requestID string) (*WorkflowExecution, error) {
 	return v.en.TriggerSchedule(ns, id, requestID)
+}
+
+// StartWorkflow starts a new workflow execution in ns (default "default") within
+// this principal's shard.
+func (v View) StartWorkflow(ns, workflowID, runID string, typ TypeRef, taskQueue string, input any) (*WorkflowExecution, error) {
+	return v.en.StartWorkflow(ns, workflowID, runID, typ, taskQueue, input)
+}
+
+// StartWorkflowWithRequestID is the idempotent form of StartWorkflow.
+func (v View) StartWorkflowWithRequestID(ns, workflowID, runID string, typ TypeRef, taskQueue string, input any, requestID string) (*WorkflowExecution, error) {
+	return v.en.StartWorkflowWithRequestID(ns, workflowID, runID, typ, taskQueue, input, requestID)
+}
+
+// CancelWorkflow requests cancellation of a running workflow in ns (default "default").
+func (v View) CancelWorkflow(ns, workflowID, runID string) (*WorkflowExecution, error) {
+	return v.en.CancelWorkflow(ns, workflowID, runID)
+}
+
+// CancelWorkflowWithReason requests cancellation with an explicit reason and identity.
+func (v View) CancelWorkflowWithReason(ns, workflowID, runID, reason, identity string) (*WorkflowExecution, error) {
+	return v.en.CancelWorkflowWithReason(ns, workflowID, runID, reason, identity)
+}
+
+// TerminateWorkflow forcibly terminates a running workflow in ns (default "default").
+func (v View) TerminateWorkflow(ns, workflowID, runID string) (*WorkflowExecution, error) {
+	return v.en.TerminateWorkflow(ns, workflowID, runID)
+}
+
+// TerminateWorkflowWithReason forcibly terminates a workflow with an explicit reason and identity.
+func (v View) TerminateWorkflowWithReason(ns, workflowID, runID, reason, identity string) (*WorkflowExecution, error) {
+	return v.en.TerminateWorkflowWithReason(ns, workflowID, runID, reason, identity)
+}
+
+// SignalWorkflow sends a signal to a running workflow in ns (default "default").
+func (v View) SignalWorkflow(ns, workflowID, runID, name string, payload any) error {
+	return v.en.SignalWorkflow(ns, workflowID, runID, name, payload)
+}
+
+// SignalWithStartWorkflow signals a running workflow or atomically starts and signals one.
+func (v View) SignalWithStartWorkflow(ns, workflowID, runID string, typ TypeRef, taskQueue string, input any, signalName string, signalPayload any, requestID string) (*WorkflowExecution, error) {
+	return v.en.SignalWithStartWorkflow(ns, workflowID, runID, typ, taskQueue, input, signalName, signalPayload, requestID)
+}
+
+// RegisterWorker registers a worker scoped to this view's org and namespace (default "default").
+func (v View) RegisterWorker(w Worker) {
+	w.Org = v.en.principal.Org
+	w.Namespace = normalizeNamespace(w.Namespace)
+	v.en.workers.Register(w)
 }
 
 // ListWorkflows returns every workflow execution in ns (this org's shard) —
@@ -675,8 +739,9 @@ func (e *Embedded) Stop(ctx context.Context) error {
 }
 
 // ClusterHandler exposes /v1/tasks/cluster, /v1/tasks/cluster/health,
-// /v1/tasks/namespaces/{ns}/migrate. Probe routes are unauthenticated;
-// migrate accepts the same X-Org-Id-scoped identity as everything else.
+// /v1/tasks/migrate, and the legacy /v1/tasks/namespaces/{ns}/migrate alias.
+// Probe routes are unauthenticated; migrate accepts the same X-Org-Id-scoped
+// identity as everything else.
 func (e *Embedded) ClusterHandler() http.Handler {
 	mux := http.NewServeMux()
 	serve := func(fn func(rq call) answer) http.HandlerFunc {
@@ -684,6 +749,9 @@ func (e *Embedded) ClusterHandler() http.Handler {
 	}
 	mux.HandleFunc("/v1/tasks/cluster", serve(e.clusterStatus))
 	mux.HandleFunc("/v1/tasks/cluster/health", serve(e.clusterHealth))
+	mux.HandleFunc("/v1/tasks/migrate", func(w http.ResponseWriter, r *http.Request) {
+		e.migrate(asked(r), defaultNamespace).write(w)
+	})
 	mux.HandleFunc("/v1/tasks/namespaces/", func(w http.ResponseWriter, r *http.Request) {
 		const prefix = "/v1/tasks/namespaces/"
 		if !strings.HasPrefix(r.URL.Path, prefix) || !strings.HasSuffix(r.URL.Path, "/migrate") {
@@ -867,6 +935,23 @@ func (e *Embedded) EventsHandler() http.Handler { return e.sseHandler() }
 // The operations themselves are in the handleX family below and hold no
 // net/http type: this mux and Surface's routes both reach them, so the two
 // transports answer the same bytes by construction rather than by agreement.
+// flatResources lists the top-level org-scoped resource segments mounted
+// directly under /v1/tasks/<kind>[/...] without requiring /namespaces/{ns}/.
+var flatResources = []string{
+	"workflows",
+	"schedules",
+	"batches",
+	"deployments",
+	"nexus",
+	"identities",
+	"task-queues",
+	"workers",
+	"search-attributes",
+	"metadata",
+	"archival",
+	"activities",
+}
+
 func (e *Embedded) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -882,14 +967,38 @@ func (e *Embedded) HTTPHandler() http.Handler {
 		return settings(rq)
 	}))
 
-	// /v1/tasks/namespaces
+	// /v1/tasks/namespaces — passive backward-compatibility alias.
 	mux.HandleFunc("/v1/tasks/namespaces", serve(namespaces))
 
-	// /v1/tasks/nexus — cross-namespace aggregate (read-only).
-	mux.HandleFunc("/v1/tasks/nexus", serve(endpoints))
+	// Primary flat org-scoped routes: /v1/tasks/{workflows,schedules,...}[/...]
+	// Resolves internal namespace to "default", strictly scoped via auth.OrgID(ctx).
+	for _, kind := range flatResources {
+		kind := kind
+		exact := "/v1/tasks/" + kind
+		prefix := exact + "/"
+		mux.HandleFunc(exact, func(w http.ResponseWriter, r *http.Request) {
+			rq := asked(r)
+			en := e.engine.As(Org(auth.OrgID(rq.ctx)))
+			resource(rq, en, defaultNamespace, kind, nil).write(w)
+		})
+		mux.HandleFunc(prefix, func(w http.ResponseWriter, r *http.Request) {
+			rq := asked(r)
+			en := e.engine.As(Org(auth.OrgID(rq.ctx)))
+			rest := strings.TrimPrefix(r.URL.Path, prefix)
+			if rest == "" {
+				absent().write(w)
+				return
+			}
+			sub := strings.Split(rest, "/")
+			if a, ok := grammar(defaultNamespace, sub); !ok {
+				a.write(w)
+				return
+			}
+			resource(rq, en, defaultNamespace, kind, sub).write(w)
+		})
+	}
 
-	// /v1/tasks/namespaces/{ns}[/...] — matched by path segment, which is what
-	// a ServeMux can express. Surface registers the same operations as routes.
+	// /v1/tasks/namespaces/{ns}[/...] — passive backward-compatibility alias.
 	mux.HandleFunc("/v1/tasks/namespaces/", func(w http.ResponseWriter, r *http.Request) {
 		rq := asked(r)
 		en := e.engine.As(Org(auth.OrgID(rq.ctx)))
@@ -1001,15 +1110,6 @@ func namespaces(rq call, en *engine) answer {
 	default:
 		return absent()
 	}
-}
-
-// endpoints is the cross-namespace nexus aggregate at /v1/tasks/nexus.
-func endpoints(rq call, en *engine) answer {
-	if rq.method != http.MethodGet {
-		return absent()
-	}
-	rows, err := en.ListAllNexusEndpoints()
-	return data(err, map[string]any{"endpoints": rows})
 }
 
 // namespace reads or deprecates one namespace at /v1/tasks/namespaces/{ns}.
@@ -1247,8 +1347,8 @@ func handleTaskQueues(rq call, en *engine, ns string, sub []string) answer {
 		}
 		return data(nil, taskQueueDetail(rows, sub[0]))
 	case len(sub) == 2 && sub[1] == "workers" && rq.method == http.MethodGet:
-		// Filter the registry by task queue name (sub[0]).
-		all := en.workers.List(ns)
+		// Filter the registry by task queue name (sub[0]), scoped to this org.
+		all := en.workers.ListForOrg(en.principal.Org, ns)
 		out := make([]Worker, 0, len(all))
 		for _, w := range all {
 			if w.TaskQueue == sub[0] {
@@ -1272,14 +1372,14 @@ func handleTaskQueues(rq call, en *engine, ns string, sub []string) answer {
 	}
 }
 
-// handleWorkers — namespace-wide worker listing. Stub registry: workers
-// self-register via Embedded.RegisterWorker on first poll/heartbeat.
+// handleWorkers — org+namespace worker listing. Workers self-register via
+// Embedded.RegisterWorker, View.RegisterWorker, or ZAP subscribe.
 func handleWorkers(rq call, en *engine, ns string, sub []string) answer {
 	switch {
 	case len(sub) == 0 && rq.method == http.MethodGet:
-		return data(nil, map[string]any{"workers": en.workers.List(ns)})
+		return data(nil, map[string]any{"workers": en.workers.ListForOrg(en.principal.Org, ns)})
 	case len(sub) == 1 && rq.method == http.MethodGet:
-		wk, ok := en.workers.Get(ns, sub[0])
+		wk, ok := en.workers.GetForOrg(en.principal.Org, ns, sub[0])
 		if !ok {
 			return fault(404, "worker not found")
 		}
@@ -2039,11 +2139,17 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		if s.Action.ActivityType.Name != "" {
 			act["activity_type"] = s.Action.ActivityType.Name
 		}
+		spec := map[string]any{
+			"cron": s.Spec.CronString,
+		}
+		if len(s.Spec.Interval) > 0 {
+			if d, err := time.ParseDuration(s.Spec.Interval[0].Interval); err == nil && d > 0 {
+				spec["interval_ms"] = d.Milliseconds()
+			}
+		}
 		return map[string]any{
-			"id": s.ScheduleId,
-			"spec": map[string]any{
-				"cron": s.Spec.CronString,
-			},
+			"id":     s.ScheduleId,
+			"spec":   spec,
 			"action": act,
 			"paused": s.State.Paused,
 		}
@@ -2343,7 +2449,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 				return nil, 400, err.Error()
 			}
 			en.workers.Register(Worker{
-				Identity: strOr(req, "identity", from), Namespace: ns, TaskQueue: q,
+				Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
 				SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
 			})
 			return map[string]string{"subscription_id": id}, 200, ""
@@ -2356,7 +2462,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 				return nil, 400, err.Error()
 			}
 			en.workers.Register(Worker{
-				Identity: strOr(req, "identity", from), Namespace: ns, TaskQueue: q,
+				Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
 				SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
 			})
 			return map[string]string{"subscription_id": id}, 200, ""
@@ -2592,6 +2698,10 @@ func int64Field(req map[string]any, key string) int64 {
 		return x
 	case int:
 		return int64(x)
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n
+		}
 	}
 	return 0
 }
@@ -2645,6 +2755,16 @@ func scheduleFromSDK(req map[string]any, defaultNS string) Schedule {
 			// decode straight into the spec's interval entries via their json tags.
 			raw, _ := json.Marshal(iv)
 			_ = json.Unmarshal(raw, &s.Spec.Interval)
+		}
+		if ms := int64Field(spec, "interval_ms"); ms > 0 {
+			// Match pkg/sdk/client/schedule.go's ms-on-the-wire contract so SDK
+			// interval schedules are decoded into the engine's interval entries.
+			s.Spec.Interval = append(s.Spec.Interval, struct {
+				Interval string `json:"interval"`
+				Phase    string `json:"phase,omitempty"`
+			}{
+				Interval: (time.Duration(ms) * time.Millisecond).String(),
+			})
 		}
 	}
 	if action, ok := sched["action"].(map[string]any); ok {
