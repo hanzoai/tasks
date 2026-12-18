@@ -79,11 +79,29 @@ func (e *engine) StartActivity(ns, activityID, runID string, typ TypeRef, taskQu
 	})
 }
 
+// requireActivityNamespace ensures the default namespace exists when callers
+// omit a namespace (org-scoped flat /v1/tasks/activities), while still
+// requiring explicit registration for named custom lanes such as "gpu-jobs"
+// (so enqueuing into an unlinked GPU lane refuses with "not registered").
+func (e *engine) requireActivityNamespace(ns string) (string, error) {
+	ns = normalizeNamespace(ns)
+	if ns == defaultNamespace {
+		if _, err := e.namespace(ns); err != nil {
+			return "", err
+		}
+		return ns, nil
+	}
+	if _, ok, _ := e.DescribeNamespace(ns); !ok {
+		return "", fmt.Errorf("namespace %q not registered", ns)
+	}
+	return ns, nil
+}
+
 // StartActivityWithOptions persists a standalone activity with optional
 // priority and deferred NotBefore scheduling.
 func (e *engine) StartActivityWithOptions(ns string, opts StartActivityOptions) (*StandaloneActivity, error) {
-	ns = normalizeNamespace(ns)
-	if _, err := e.namespace(ns); err != nil {
+	ns, err := e.requireActivityNamespace(ns)
+	if err != nil {
 		return nil, err
 	}
 	a, _, err := e.startActivityOnceOpts(ns, opts)
@@ -465,8 +483,8 @@ func (e *engine) emitReapedEvents(events []storepkg.ActivityReapedEvent, notifyL
 // FOR UPDATE SKIP LOCKED on PostgreSQL and a bounded atomic transaction on
 // SQLite — zero full activity table scans and zero global claim locks.
 func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, error) {
-	ns = normalizeNamespace(ns)
-	if _, err := e.namespace(ns); err != nil {
+	ns, err := e.requireActivityNamespace(ns)
+	if err != nil {
 		return nil, false, err
 	}
 	a, ok, _, err := e.claimNextActivityOnce(context.Background(), ns, taskQueue, identity, lease)
@@ -559,7 +577,8 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 	if wait > 60*time.Second {
 		wait = 60 * time.Second
 	}
-	if _, err := e.namespace(ns); err != nil {
+	ns, err := e.requireActivityNamespace(ns)
+	if err != nil {
 		return nil, false, err
 	}
 
