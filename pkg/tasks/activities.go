@@ -23,6 +23,7 @@ import (
 const (
 	activityStateScheduled = storepkg.ActivityStatusScheduled
 	activityStateStarted   = storepkg.ActivityStatusStarted
+	activityStatePaused    = storepkg.ActivityStatusPaused
 	activityStateCompleted = storepkg.ActivityStatusCompleted
 	activityStateFailed    = storepkg.ActivityStatusFailed
 	activityStateCanceled  = storepkg.ActivityStatusCanceled
@@ -32,6 +33,11 @@ const (
 // fail, or complete an activity using an outdated lease epoch/token, an
 // expired lease, or a non-owning identity. Maps to HTTP 409 Conflict.
 var ErrStaleLease = errors.New("activity conflict: stale lease")
+
+// ErrActivityPaused is returned when a worker heartbeats an activity that an
+// operator paused. Maps to HTTP 409 Conflict so workers yield GPU resources
+// cleanly without burning a retry attempt.
+var ErrActivityPaused = errors.New("activity conflict: paused")
 
 // activityIdempotency stores the runId previously associated with
 // (activityId, requestId) so retried StartActivity calls converge.
@@ -492,6 +498,9 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 }
 
 func (e *engine) claimNextActivityOnce(ctx context.Context, ns, taskQueue, identity string, lease time.Duration) (*StandaloneActivity, bool, time.Duration, error) {
+	if e.isTaskQueuePaused(ns, taskQueue, identity) {
+		return nil, false, 0, nil
+	}
 	res, err := e.store.be.claimActivity(
 		ctx,
 		e.principal,
@@ -990,6 +999,9 @@ func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity s
 		if isActivityTerminal(a.Status) {
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity terminal: status=%s", a.Status)
 		}
+		if a.Status == activityStatePaused {
+			return storepkg.ActivityMutationPlan{}, ErrActivityPaused
+		}
 		if a.Status != activityStateStarted {
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity conflict: status=%s", a.Status)
 		}
@@ -1090,6 +1102,9 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 		}
 		if isActivityTerminal(a.Status) {
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity terminal: status=%s", a.Status)
+		}
+		if a.Status == activityStatePaused {
+			return storepkg.ActivityMutationPlan{}, ErrActivityPaused
 		}
 		if err := checkLeaseFence(&a, q, leaseFence{identity: identity, leaseEpoch: leaseEpoch, leaseToken: leaseToken}, now); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1266,6 +1281,9 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 		if isActivityTerminal(a.Status) {
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity terminal: status=%s", a.Status)
 		}
+		if a.Status == activityStatePaused {
+			return storepkg.ActivityMutationPlan{}, ErrActivityPaused
+		}
 		if err := checkLeaseFence(&a, q, leaseFence{identity: identity, leaseEpoch: leaseEpoch, leaseToken: leaseToken}, now); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -1384,6 +1402,9 @@ func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType
 		}
 		if isActivityTerminal(a.Status) {
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity terminal: status=%s", a.Status)
+		}
+		if a.Status == activityStatePaused && status != activityStateCanceled {
+			return storepkg.ActivityMutationPlan{}, ErrActivityPaused
 		}
 		if err := checkLeaseFence(&a, q, fence, now); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
