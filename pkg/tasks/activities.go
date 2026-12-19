@@ -1271,6 +1271,10 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 		}
 		nowNs := now.UnixNano()
 		a.LastHeartbeatTime = now.Format(time.RFC3339)
+		if ns == "fleet" && a.Type.Name == "fleet.worker" {
+			// Only this bounded projection is safe to put on a list response.
+			a.LastHeartbeatDetails = fleetHeartbeat(details)
+		}
 		if a.Status == activityStateScheduled {
 			a.Status = activityStateStarted
 		}

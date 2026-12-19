@@ -154,24 +154,25 @@ type DeploymentVersion struct {
 // schedule, heartbeat, and complete activities that the engine tracks
 // without an enclosing workflow execution.
 type StandaloneActivity struct {
-	Execution              ExecutionRef `json:"execution"`
-	Type                   TypeRef      `json:"type"`
-	TaskQueue              string       `json:"taskQueue,omitempty"`
-	Status                 string       `json:"status"` // ACTIVITY_TASK_STATE_*
-	StartTime              string       `json:"startTime,omitempty"`
-	CloseTime              string       `json:"closeTime,omitempty"`
-	RetryPolicy            *RetryPolicy `json:"retryPolicy,omitempty"`
-	Input                  any          `json:"input,omitempty"`
-	Result                 any          `json:"result,omitempty"`
-	FailureCause           string       `json:"failureCause,omitempty"`
-	Identity               string       `json:"identity,omitempty"`
-	Attempt                int          `json:"attempt"`
-	MaximumAttempts        int          `json:"maximumAttempts,omitempty"`
-	ScheduleToCloseTimeout string       `json:"scheduleToCloseTimeout,omitempty"`
-	ScheduleToStartTimeout string       `json:"scheduleToStartTimeout,omitempty"`
-	StartToCloseTimeout    string       `json:"startToCloseTimeout,omitempty"`
-	HeartbeatTimeout       string       `json:"heartbeatTimeout,omitempty"`
-	LastHeartbeatTime      string       `json:"lastHeartbeatTime,omitempty"`
+	Execution              ExecutionRef    `json:"execution"`
+	Type                   TypeRef         `json:"type"`
+	TaskQueue              string          `json:"taskQueue,omitempty"`
+	Status                 string          `json:"status"` // ACTIVITY_TASK_STATE_*
+	StartTime              string          `json:"startTime,omitempty"`
+	CloseTime              string          `json:"closeTime,omitempty"`
+	RetryPolicy            *RetryPolicy    `json:"retryPolicy,omitempty"`
+	Input                  any             `json:"input,omitempty"`
+	Result                 any             `json:"result,omitempty"`
+	FailureCause           string          `json:"failureCause,omitempty"`
+	Identity               string          `json:"identity,omitempty"`
+	Attempt                int             `json:"attempt"`
+	MaximumAttempts        int             `json:"maximumAttempts,omitempty"`
+	ScheduleToCloseTimeout string          `json:"scheduleToCloseTimeout,omitempty"`
+	ScheduleToStartTimeout string          `json:"scheduleToStartTimeout,omitempty"`
+	StartToCloseTimeout    string          `json:"startToCloseTimeout,omitempty"`
+	HeartbeatTimeout       string          `json:"heartbeatTimeout,omitempty"`
+	LastHeartbeatTime      string          `json:"lastHeartbeatTime,omitempty"`
+	LastHeartbeatDetails   *FleetHeartbeat `json:"lastHeartbeatDetails,omitempty"`
 	// LeaseExpiry (RFC3339) is set when a worker claims the activity
 	// (ClaimNextActivity), refreshed on each heartbeat, and cleared when the
 	// lease is reaped. Empty ⇒ the activity is not lease-managed (e.g. a
