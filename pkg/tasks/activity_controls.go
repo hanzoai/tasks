@@ -180,6 +180,12 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 			leaseExpNs = q.LeaseExpiresNs
 		}
 		entry := activityEntryFromDoc(e.principal, ns, &a, schedNs, runAtNs, leaseExpNs, nowNs)
+		action := storepkg.ActivityQueueUpsert
+		if a.Status == activityStatePaused {
+			// Paused rows are not active-queue entries (ParseActivityQueueEntry skips them).
+			action = storepkg.ActivityQueueDelete
+			entry = storepkg.ActivityQueueEntry{}
+		}
 		var wk *storepkg.ActivityWakeup
 		if a.Status == activityStateScheduled {
 			wakeRunAt := int64(0)
@@ -198,7 +204,7 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
 			HistJSON: histJSON,
-			Action:   storepkg.ActivityQueueUpsert,
+			Action:   action,
 			Entry:    entry,
 			Wakeup:   wk,
 		}, nil
@@ -232,7 +238,6 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 			return storepkg.ActivityMutationPlan{}, fmt.Errorf("activity terminal: status=%s", a.Status)
 		}
 		prevStatus := a.Status
-		nowNs := now.UnixNano()
 		a.Status = activityStatePaused
 		a.PausedAt = now.Format(time.RFC3339)
 		a.PauseReason = reason
@@ -259,17 +264,12 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
-		schedNs := nowNs
-		if q != nil && q.ScheduledAtNs > 0 {
-			schedNs = q.ScheduledAtNs
-		}
-		entry := activityEntryFromDoc(e.principal, ns, &a, schedNs, 0, 0, nowNs)
+		// Paused rows leave the active claim index; ResumeActivity re-inserts them.
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
 			HistJSON: histJSON,
-			Action:   storepkg.ActivityQueueUpsert,
-			Entry:    entry,
+			Action:   storepkg.ActivityQueueDelete,
 		}, nil
 	})
 	if err != nil {

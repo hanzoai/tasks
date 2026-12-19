@@ -11,7 +11,9 @@ import (
 
 func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 	en, _ := engineFixture(t)
-	if err := en.RegisterNamespace(Namespace{Name: "gpu-jobs"}); err != nil {
+	if err := en.RegisterNamespace(Namespace{
+		NamespaceInfo: NamespaceInfo{Name: "gpu-jobs", State: "NAMESPACE_STATE_REGISTERED"},
+	}); err != nil {
 		t.Fatalf("RegisterNamespace: %v", err)
 	}
 
@@ -114,7 +116,9 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 
 func TestActivityControlsHTTP(t *testing.T) {
 	_, h := httpFixture(t)
-	code, _ := httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces", map[string]any{"name": "gpu-jobs"})
+	code, _ := httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces", map[string]any{
+		"namespaceInfo": map[string]any{"name": "gpu-jobs", "state": "NAMESPACE_STATE_REGISTERED"},
+	})
 	if code != 200 {
 		t.Fatalf("register ns: %d", code)
 	}
