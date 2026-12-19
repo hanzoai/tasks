@@ -16,8 +16,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"hanzo.ai/tasks/pkg/auth"
 )
@@ -34,37 +36,93 @@ type Event struct {
 	Data       any    `json:"data,omitempty"`
 }
 
-// broker is a tiny fan-out: subscribers receive every event published.
-// Bounded buffers per subscriber drop the oldest event under back-pressure
-// rather than blocking the publisher. Designed for single-process tasks;
+// Only identifiers and readiness hints are needed by a worker waiting to
+// claim. Do not fan out task inputs, results or lease tokens in this mode.
+type activitySignal struct {
+	TaskQueue  string `json:"taskQueue,omitempty"`
+	NotBefore  string `json:"notBefore,omitempty"`
+	DeferCount int    `json:"deferCount,omitempty"`
+}
+
+func signalFor(data any) *activitySignal {
+	switch a := data.(type) {
+	case *StandaloneActivity:
+		if a != nil {
+			return &activitySignal{TaskQueue: a.TaskQueue, NotBefore: a.NotBefore, DeferCount: a.DeferCount}
+		}
+	case *activitySignal:
+		return a
+	case map[string]any:
+		q, _ := a["taskQueue"].(string)
+		nb, _ := a["notBefore"].(string)
+		if q != "" || nb != "" {
+			return &activitySignal{TaskQueue: q, NotBefore: nb}
+		}
+	}
+	return nil
+}
+
+type streamScope struct {
+	org, namespace, workflow, run string
+	signals                       bool
+}
+
+// Only the authenticated context supplies org. Query fields can narrow a
+// subscription further, but cannot change its principal.
+func scopeFrom(org string, q url.Values) streamScope {
+	return streamScope{org: org, namespace: q.Get("namespace"), workflow: q.Get("workflow_id"),
+		run: q.Get("run_id"), signals: q.Get("view") == "signals"}
+}
+
+func (s streamScope) accepts(e Event) bool {
+	return (s.org == "" || s.org == e.OrgID) && (s.namespace == "" || s.namespace == e.Namespace) &&
+		(s.workflow == "" || s.workflow == e.WorkflowID) && (s.run == "" || s.run == e.RunID)
+}
+
+type eventSub struct {
+	scope streamScope
+	ch    chan Event
+	gap   chan struct{}
+}
+
+// The broker never blocks a publisher. On overflow an SSE client must
+// reconnect and reconcile. In-process subscribers keep the latest events.
 // Among replicas of one engine each replica has its own broker, and relays what it
 // publishes through tap (EmbedConfig.Relay) to the others, which deliver it to their
 // subscribers without relaying it again.
 type broker struct {
 	mu      sync.RWMutex
 	nextID  atomic.Uint64
-	subs    map[uint64]chan Event
+	subs    map[uint64]eventSub
 	bufSize int
 	tap     func(Event)
 }
 
 func newBroker() *broker {
-	return &broker{subs: map[uint64]chan Event{}, bufSize: 256}
+	return &broker{subs: map[uint64]eventSub{}, bufSize: 256}
 }
 
 func (b *broker) subscribe() (uint64, <-chan Event) {
+	id, sub := b.listen(streamScope{}, false)
+	return id, sub.ch
+}
+
+func (b *broker) listen(scope streamScope, stream bool) (uint64, eventSub) {
 	id := b.nextID.Add(1)
-	ch := make(chan Event, b.bufSize)
+	sub := eventSub{scope: scope, ch: make(chan Event, b.bufSize)}
+	if stream {
+		sub.gap = make(chan struct{}, 1)
+	}
 	b.mu.Lock()
-	b.subs[id] = ch
+	b.subs[id] = sub
 	b.mu.Unlock()
-	return id, ch
+	return id, sub
 }
 
 func (b *broker) unsubscribe(id uint64) {
 	b.mu.Lock()
-	if ch, ok := b.subs[id]; ok {
-		close(ch)
+	if sub, ok := b.subs[id]; ok {
+		close(sub.ch)
 		delete(b.subs, id)
 	}
 	b.mu.Unlock()
@@ -84,10 +142,28 @@ func (b *broker) publish(e Event) {
 func (b *broker) deliver(e Event) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for _, ch := range b.subs {
+	for _, sub := range b.subs {
+		if !sub.scope.accepts(e) {
+			continue
+		}
+		ch := sub.ch
+		msg := e
+		if sub.scope.signals {
+			msg.Data = nil
+			if d := signalFor(e.Data); d != nil {
+				msg.Data = d
+			}
+		}
 		select {
-		case ch <- e:
+		case ch <- msg:
 		default:
+			if sub.gap != nil {
+				select {
+				case sub.gap <- struct{}{}:
+				default:
+				}
+				continue
+			}
 			// Drop the oldest then enqueue. Keeps the latest events
 			// flowing to slow clients without backing up the engine.
 			select {
@@ -95,7 +171,7 @@ func (b *broker) deliver(e Event) {
 			default:
 			}
 			select {
-			case ch <- e:
+			case ch <- msg:
 			default:
 			}
 		}
@@ -122,7 +198,7 @@ func (e *Embedded) sseHandler() http.Handler {
 		for _, h := range eventHeaders {
 			w.Header().Set(h[0], h[1])
 		}
-		e.feed(r.Context(), auth.OrgID(r.Context()), w, func() error { flusher.Flush(); return nil })
+		e.feed(r.Context(), scopeFrom(auth.OrgID(r.Context()), r.URL.Query()), w, func() error { flusher.Flush(); return nil })
 	})
 }
 
@@ -130,8 +206,18 @@ func (e *Embedded) sseHandler() http.Handler {
 // closes, or the client stops reading. org "" sees the full unscoped firehose
 // (embedded/dev); otherwise only events tagged with that tenant. flush pushes
 // each frame and reports a connection that can no longer take one.
-func (e *Embedded) feed(ctx context.Context, org string, w io.Writer, flush func() error) {
-	// Hello frame so clients know the stream is live.
+func (e *Embedded) feed(ctx context.Context, scope streamScope, w io.Writer, flush func() error) {
+	// Subscribe before the first flush. A client can safely read its initial
+	// snapshot as soon as it sees the headers.
+	id, sub := e.engine.broker.listen(scope, true)
+	defer e.engine.broker.unsubscribe(id)
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+	writeFeed(ctx, sub, w, flush, keepalive.C)
+}
+
+// Heartbeats are transport comments only. There is no state read or event.
+func writeFeed(ctx context.Context, sub eventSub, w io.Writer, flush func() error, heartbeat <-chan time.Time) {
 	if _, err := io.WriteString(w, ": hanzo-tasks event stream\n\n"); err != nil {
 		return
 	}
@@ -139,19 +225,19 @@ func (e *Embedded) feed(ctx context.Context, org string, w io.Writer, flush func
 		return
 	}
 
-	id, ch := e.engine.broker.subscribe()
-	defer e.engine.broker.unsubscribe(id)
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-ch:
-			if !ok {
+		case <-sub.gap:
+			return
+		case <-heartbeat:
+			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil || flush() != nil {
 				return
 			}
-			if org != "" && ev.OrgID != org {
-				continue
+		case ev, ok := <-sub.ch:
+			if !ok {
+				return
 			}
 			body, err := json.Marshal(ev)
 			if err != nil {

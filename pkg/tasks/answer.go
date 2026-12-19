@@ -56,13 +56,16 @@ func (rq call) stream(v any) error {
 	return json.NewDecoder(bytes.NewReader(rq.body)).Decode(v)
 }
 
-// answer is what an operation writes: a status, at most one content type and
-// the exact bytes of the body.
+const nextReadyHeader = "X-Hanzo-Next-Ready-Ms"
+
+// answer is what an operation writes, including an optional readiness hint
+// when a claim is empty and a future deadline is already known.
 type answer struct {
-	status  int
-	ctype   string
-	nosniff bool
-	body    []byte
+	nextReadyMs string
+	status      int
+	ctype       string
+	nosniff     bool
+	body        []byte
 }
 
 const (
@@ -111,6 +114,9 @@ func render(v any) []byte {
 
 // write puts a on a net/http response.
 func (a answer) write(w http.ResponseWriter) {
+	if a.nextReadyMs != "" {
+		w.Header().Set(nextReadyHeader, a.nextReadyMs)
+	}
 	if a.ctype != "" {
 		w.Header().Set("Content-Type", a.ctype)
 	}
@@ -125,6 +131,9 @@ func (a answer) write(w http.ResponseWriter) {
 
 // send puts a on a zip response.
 func (a answer) send(c *zip.Ctx) error {
+	if a.nextReadyMs != "" {
+		c.SetHeader(nextReadyHeader, a.nextReadyMs)
+	}
 	if a.ctype != "" {
 		c.SetHeader("Content-Type", a.ctype)
 	}

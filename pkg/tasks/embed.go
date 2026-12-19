@@ -23,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	"lux.network/zap"
 	"hanzo.ai/authz/edge"
 	"hanzo.ai/tasks/pkg/auth"
 	"hanzo.ai/tasks/pkg/sdk/client"
@@ -31,6 +30,7 @@ import (
 	"hanzo.ai/tasks/pkg/tasks/replication"
 	"hanzo.ai/tasks/pkg/tasks/routing"
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
+	"lux.network/zap"
 )
 
 var base64Std = base64.StdEncoding
@@ -199,13 +199,14 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 	en.sweep = tm.sweep
 	const tasksNotifyChannel = "hanzo_tasks_events"
 	type pgEventNote struct {
-		Origin     string `json:"o"`
-		Kind       string `json:"k"`
-		OrgID      string `json:"org,omitempty"`
-		Namespace  string `json:"ns,omitempty"`
-		WorkflowID string `json:"wf,omitempty"`
-		RunID      string `json:"run,omitempty"`
-		ScheduleID string `json:"sid,omitempty"`
+		Origin     string          `json:"o"`
+		Kind       string          `json:"k"`
+		OrgID      string          `json:"org,omitempty"`
+		Namespace  string          `json:"ns,omitempty"`
+		WorkflowID string          `json:"wf,omitempty"`
+		RunID      string          `json:"run,omitempty"`
+		ScheduleID string          `json:"sid,omitempty"`
+		Signal     *activitySignal `json:"s,omitempty"`
 	}
 	var pgNotifyCh chan string
 	var instanceID string
@@ -228,6 +229,7 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 					WorkflowID: ev.WorkflowID,
 					RunID:      ev.RunID,
 					ScheduleID: ev.ScheduleID,
+					Signal:     signalFor(ev.Data),
 				}); err == nil {
 					select {
 					case pgNotifyCh <- string(raw):
@@ -344,7 +346,12 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 			if json.Unmarshal([]byte(payload), &note) != nil || note.Origin == instanceID || note.Kind == "" {
 				return
 			}
+			var data any
+			if note.Signal != nil {
+				data = note.Signal
+			}
 			e.Hear(Event{
+				Data:       data,
 				Kind:       note.Kind,
 				OrgID:      note.OrgID,
 				Namespace:  note.Namespace,
@@ -438,7 +445,7 @@ func (e *Embedded) Hear(ev Event) {
 	case "activity.scheduled", "activity.deferred", "activity.timedout", "activity.retrying":
 		var tq string
 		var runAtNs int64
-		if a, ok := ev.Data.(*StandaloneActivity); ok && a != nil {
+		if a := signalFor(ev.Data); a != nil {
 			tq = a.TaskQueue
 			if a.NotBefore != "" {
 				if t, err := time.Parse(time.RFC3339Nano, a.NotBefore); err == nil {
@@ -1863,12 +1870,34 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 			WaitSeconds  int    `json:"waitSeconds"`
 		}
 		_ = rq.decode(&req)
+		// A subscriber that reconnects after a deferral needs a wake-up
+		// deadline even if it missed the event. Reuse the indexed claim
+		// result, without a list read or an extra query.
+		lease := time.Duration(req.LeaseSeconds) * time.Second
+		if req.WaitSeconds == 0 {
+			scoped, err := en.requireActivityNamespace(ns)
+			if err != nil {
+				return fault(400, err.Error())
+			}
+			a, ok, due, err := en.claimNextActivityOnce(rq.ctx, scoped, req.TaskQueue, req.Identity, lease)
+			if err != nil {
+				return fault(400, err.Error())
+			}
+			if ok {
+				return data(nil, a)
+			}
+			r := empty(http.StatusNoContent)
+			if due > 0 {
+				r.nextReadyMs = fmt.Sprint(1 + int64((due-1)/time.Millisecond))
+			}
+			return r
+		}
 		a, ok, err := en.ClaimNextActivityWait(
 			rq.ctx,
 			ns,
 			req.TaskQueue,
 			req.Identity,
-			time.Duration(req.LeaseSeconds)*time.Second,
+			lease,
 			time.Duration(req.WaitSeconds)*time.Second,
 		)
 		if err != nil {

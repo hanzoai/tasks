@@ -299,8 +299,8 @@ func (e *Embedded) tail(c *zip.Ctx) error {
 		c.SetHeader(h[0], h[1])
 	}
 	ctx := c.Context()
-	org := auth.OrgID(ctx)
-	return c.SendStreamWriter(func(w *bufio.Writer) { e.feed(ctx, org, w, w.Flush) })
+	scope := scopeFrom(auth.OrgID(ctx), taken(c).query)
+	return c.SendStreamWriter(func(w *bufio.Writer) { e.feed(ctx, scope, w, w.Flush) })
 }
 
 // taken reads one zip request as an operation reads it. The query is parsed
