@@ -181,10 +181,23 @@ type StandaloneActivity struct {
 	LeaseToken     string `json:"leaseToken,omitempty"`
 	Priority       int    `json:"priority,omitempty"`
 	NotBefore      string `json:"notBefore,omitempty"`
+	PausedAt       string `json:"pausedAt,omitempty"`
+	PauseReason    string `json:"pauseReason,omitempty"`
+	PausedBy       string `json:"pausedBy,omitempty"`
 	DeferCount     int    `json:"deferCount,omitempty"`
 	LastBusyReason string `json:"lastBusyReason,omitempty"`
 	ScheduleId     string `json:"scheduleId,omitempty"`
 	HistoryLength  int64  `json:"historyLength,omitempty"`
+}
+
+// TaskQueuePause records operator pause/drain state for a task queue or worker node.
+type TaskQueuePause struct {
+	Namespace string `json:"namespace"`
+	TaskQueue string `json:"taskQueue"`
+	Paused    bool   `json:"paused"`
+	Reason    string `json:"reason,omitempty"`
+	PausedBy  string `json:"pausedBy,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
 // RetryPolicy — schedule retry knobs for an activity.

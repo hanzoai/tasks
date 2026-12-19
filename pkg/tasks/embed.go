@@ -923,6 +923,55 @@ func (e *Embedded) CancelActivityForOrg(org, ns, activityID, runID, reason, iden
 	return e.engine.As(Org(org)).CancelActivity(ns, activityID, runID, reason, identity)
 }
 
+// UpdateActivityPriorityForOrg atomically updates a non-terminal activity's priority
+// (and optional taskQueue lane) in org's shard.
+func (e *Embedded) UpdateActivityPriorityForOrg(org, ns, activityID, runID string, priority int, taskQueue, reason, identity string) (*StandaloneActivity, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).UpdateActivityPriority(ns, activityID, runID, priority, taskQueue, reason, identity)
+}
+
+// PauseActivityForOrg pauses a queued or running activity in org's shard.
+func (e *Embedded) PauseActivityForOrg(org, ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).PauseActivity(ns, activityID, runID, reason, identity)
+}
+
+// ResumeActivityForOrg resumes a paused activity in org's shard.
+func (e *Embedded) ResumeActivityForOrg(org, ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).ResumeActivity(ns, activityID, runID, reason, identity)
+}
+
+// RetryActivityForOrg requeues a failed or canceled activity in org's shard.
+func (e *Embedded) RetryActivityForOrg(org, ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).RetryActivity(ns, activityID, runID, reason, identity)
+}
+
+// PauseTaskQueueForOrg pauses or resumes claims on a task queue or worker node in org's shard.
+func (e *Embedded) PauseTaskQueueForOrg(org, ns, taskQueue string, paused bool, reason, identity string) (*TaskQueuePause, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).PauseTaskQueue(ns, taskQueue, paused, reason, identity)
+}
+
+// PausedTaskQueuesForOrg lists currently paused task queues / worker nodes in org's shard.
+func (e *Embedded) PausedTaskQueuesForOrg(org, ns string) ([]TaskQueuePause, error) {
+	if e == nil || e.engine == nil {
+		return nil, fmt.Errorf("tasks engine not ready")
+	}
+	return e.engine.As(Org(org)).ListPausedTaskQueues(ns)
+}
+
 // EventsHandler returns the SSE realtime stream of engine events.
 func (e *Embedded) EventsHandler() http.Handler { return e.sseHandler() }
 
@@ -1340,12 +1389,33 @@ func handleTaskQueues(rq call, en *engine, ns string, sub []string) answer {
 			return fault(500, err.Error())
 		}
 		return data(nil, map[string]any{"taskQueues": aggregateTaskQueues(rows)})
+	case len(sub) == 1 && sub[0] == "paused" && rq.method == http.MethodGet:
+		rows, err := en.ListPausedTaskQueues(ns)
+		return data(err, map[string]any{"paused": rows})
 	case len(sub) == 1 && rq.method == http.MethodGet:
 		rows, err := en.ListWorkflows(ns)
 		if err != nil {
 			return fault(500, err.Error())
 		}
-		return data(nil, taskQueueDetail(rows, sub[0]))
+		detail := taskQueueDetail(rows, sub[0])
+		detail["paused"] = en.IsTaskQueuePaused(ns, sub[0])
+		return data(nil, detail)
+	case len(sub) == 2 && sub[1] == "pause" && rq.method == http.MethodPost:
+		var req struct {
+			Reason   string `json:"reason"`
+			Identity string `json:"identity"`
+		}
+		_ = rq.decode(&req)
+		st, err := en.PauseTaskQueue(ns, sub[0], true, req.Reason, req.Identity)
+		return data(err, st)
+	case len(sub) == 2 && sub[1] == "resume" && rq.method == http.MethodPost:
+		var req struct {
+			Reason   string `json:"reason"`
+			Identity string `json:"identity"`
+		}
+		_ = rq.decode(&req)
+		st, err := en.PauseTaskQueue(ns, sub[0], false, req.Reason, req.Identity)
+		return data(err, st)
 	case len(sub) == 2 && sub[1] == "workers" && rq.method == http.MethodGet:
 		// Filter the registry by task queue name (sub[0]), scoped to this org.
 		all := en.workers.ListForOrg(en.principal.Org, ns)
@@ -1897,6 +1967,42 @@ func handleActivities(rq call, en *engine, ns string, sub []string) answer {
 		}
 		_ = rq.decode(&req)
 		err := en.CancelActivity(ns, sub[0], sub[1], req.Reason, req.Identity)
+		return activityResult(en, ns, sub[0], sub[1], err)
+	case len(sub) == 3 && sub[2] == "priority" && rq.method == http.MethodPost:
+		var req struct {
+			Priority  int    `json:"priority"`
+			TaskQueue string `json:"taskQueue"`
+			Reason    string `json:"reason"`
+			Identity  string `json:"identity"`
+		}
+		if err := rq.decode(&req); err != nil {
+			return fault(400, err.Error())
+		}
+		_, err := en.UpdateActivityPriority(ns, sub[0], sub[1], req.Priority, req.TaskQueue, req.Reason, req.Identity)
+		return activityResult(en, ns, sub[0], sub[1], err)
+	case len(sub) == 3 && sub[2] == "pause" && rq.method == http.MethodPost:
+		var req struct {
+			Reason   string `json:"reason"`
+			Identity string `json:"identity"`
+		}
+		_ = rq.decode(&req)
+		_, err := en.PauseActivity(ns, sub[0], sub[1], req.Reason, req.Identity)
+		return activityResult(en, ns, sub[0], sub[1], err)
+	case len(sub) == 3 && sub[2] == "resume" && rq.method == http.MethodPost:
+		var req struct {
+			Reason   string `json:"reason"`
+			Identity string `json:"identity"`
+		}
+		_ = rq.decode(&req)
+		_, err := en.ResumeActivity(ns, sub[0], sub[1], req.Reason, req.Identity)
+		return activityResult(en, ns, sub[0], sub[1], err)
+	case len(sub) == 3 && sub[2] == "retry" && rq.method == http.MethodPost:
+		var req struct {
+			Reason   string `json:"reason"`
+			Identity string `json:"identity"`
+		}
+		_ = rq.decode(&req)
+		_, err := en.RetryActivity(ns, sub[0], sub[1], req.Reason, req.Identity)
 		return activityResult(en, ns, sub[0], sub[1], err)
 	case len(sub) == 3 && sub[2] == "complete" && rq.method == http.MethodPost:
 		var req struct {

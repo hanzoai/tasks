@@ -24,6 +24,7 @@ import (
 const (
 	ActivityStatusScheduled = "ACTIVITY_TASK_STATE_SCHEDULED"
 	ActivityStatusStarted   = "ACTIVITY_TASK_STATE_STARTED"
+	ActivityStatusPaused    = "ACTIVITY_TASK_STATE_PAUSED"
 	ActivityStatusCompleted = "ACTIVITY_TASK_STATE_COMPLETED"
 	ActivityStatusFailed    = "ACTIVITY_TASK_STATE_FAILED"
 	ActivityStatusCanceled  = "ACTIVITY_TASK_STATE_CANCELED"
