@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"hanzo.ai/authz"
 	"hanzo.ai/authz/edge"
 )
 
@@ -65,5 +66,5 @@ func NewValidator(cfg JWTConfig) *edge.Verifier {
 			issuers = append(issuers, iss)
 		}
 	}
-	return edge.NewVerifier(cfg.JWKSURL, issuers, audiences, cfg.TTL)
+	return edge.NewVerifier(cfg.JWKSURL, issuers, audiences, cfg.TTL, authz.WithLegacyClassicalCrypto())
 }
