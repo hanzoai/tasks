@@ -390,7 +390,7 @@ in this document was already stale before this change.)
 Production env (do-sfo3-hanzo-k8s/hanzo):
 ```
 TASKSD_JWKS_URL=http://iam.hanzo.svc/v1/iam/.well-known/jwks
-TASKSD_JWT_ISSUER=https://hanzo.id
+TASKSD_JWT_ISSUER=https://hanzo.ai   # the platform's other issuer, https://hanzo.id, is trusted with it; an org issuer is not
 TASKSD_REQUIRE_IDENTITY=true
 ```
 

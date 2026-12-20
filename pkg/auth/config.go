@@ -24,11 +24,12 @@ import (
 // JWTConfig configures the validator. An empty JWKSURL disables JWT validation, and
 // RequireIdentity then refuses every request when require is set.
 type JWTConfig struct {
-	JWKSURL string // e.g. https://hanzo.id/v1/iam/.well-known/jwks
+	JWKSURL string // e.g. https://hanzo.ai/v1/iam/.well-known/jwks
 
-	// Issuer is the primary trusted issuer, e.g. https://hanzo.id. It is widened by
-	// Issuers for a deployment that fronts more than one brand; an empty result
-	// refuses every token rather than silently disabling the check.
+	// Issuer is the primary trusted issuer, e.g. https://hanzo.ai. It is widened by
+	// Issuers for a deployment that fronts more than one brand, and by the platform's
+	// other spelling when it is one of the platform's; an empty result refuses every
+	// token rather than silently disabling the check.
 	Issuer string
 
 	// Issuers are ADDITIONAL trusted issuers beyond Issuer — the white-label brands
@@ -65,5 +66,18 @@ func NewValidator(cfg JWTConfig) *edge.Verifier {
 			issuers = append(issuers, iss)
 		}
 	}
+	// While the platform's issuer moves from hanzo.id to hanzo.ai, trusting either
+	// spelling trusts both, each matched exactly. An organization's own issuer,
+	// https://hanzo.ai/<org>, is neither of them and widens nothing.
+	if slices.ContainsFunc(issuers, func(iss string) bool { return slices.Contains(platformIssuers, iss) }) {
+		for _, p := range platformIssuers {
+			if !slices.Contains(issuers, p) {
+				issuers = append(issuers, p)
+			}
+		}
+	}
 	return edge.NewVerifier(cfg.JWKSURL, issuers, audiences, cfg.TTL)
 }
+
+// platformIssuers are the two spellings of the platform's issuer.
+var platformIssuers = []string{"https://hanzo.ai", "https://hanzo.id"}
