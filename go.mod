@@ -13,7 +13,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/time v0.15.0
-	hanzo.ai/authz v1.10.51-0.20261220122416-30793de47c19
+	hanzo.ai/authz v1.10.53
 	hanzo.ai/cek v0.2.12
 	hanzo.ai/namespace v1.2.1
 	hanzo.ai/sqlite v0.5.12
