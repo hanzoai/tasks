@@ -23,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	"lux.network/zap"
 	"hanzo.ai/authz/edge"
 	"hanzo.ai/tasks/pkg/auth"
 	"hanzo.ai/tasks/pkg/sdk/client"
@@ -31,6 +30,7 @@ import (
 	"hanzo.ai/tasks/pkg/tasks/replication"
 	"hanzo.ai/tasks/pkg/tasks/routing"
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
+	"lux.network/zap"
 )
 
 var base64Std = base64.StdEncoding

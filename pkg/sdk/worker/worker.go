@@ -51,9 +51,9 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/time/rate"
 	"hanzo.ai/tasks/pkg/sdk/client"
 	luxlog "lux.network/log"
-	"golang.org/x/time/rate"
 )
 
 // Options configures a Worker. Field shape matches

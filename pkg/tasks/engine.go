@@ -70,7 +70,7 @@ type engine struct {
 	// principal-qualified for the same reason.
 	fails *failTracker
 	// schedWake wakes runScheduler immediately when schedules or cancel marks change.
-	schedWake chan struct{}
+	schedWake  chan struct{}
 	actNotify  *activityNotifier
 	fair       *fairTenantTracker
 	listenOnce *sync.Once
@@ -78,16 +78,16 @@ type engine struct {
 
 func newEngine(s *store) *engine {
 	en := &engine{
-		store:     s,
-		broker:    newBroker(),
-		disp:      newDispatcher(),
-		workers:   newWorkerRegistry(),
-		cl:        newSolo(),
-		later:     newDeferred(),
-		sweep:     defaultTiming.sweep,
-		log:       slog.Default(),
-		fails:     newFailTracker(failReportThrottle),
-		schedWake: make(chan struct{}, 1),
+		store:      s,
+		broker:     newBroker(),
+		disp:       newDispatcher(),
+		workers:    newWorkerRegistry(),
+		cl:         newSolo(),
+		later:      newDeferred(),
+		sweep:      defaultTiming.sweep,
+		log:        slog.Default(),
+		fails:      newFailTracker(failReportThrottle),
+		schedWake:  make(chan struct{}, 1),
 		actNotify:  newActivityNotifier(defaultMaxActivityWaiters),
 		fair:       newFairTenantTracker(),
 		listenOnce: new(sync.Once),
