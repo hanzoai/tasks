@@ -165,6 +165,8 @@ gopkg.in/natefinch/lumberjack.v2 v2.2.1/go.mod h1:YD8tP3GAjkrDg1eZH7EGmyESg/lsYs
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 hanzo.ai/authz v1.10.50 h1:cbuoUWxzckn/jLD9vInoEfbY/VoSrtnX0AzYI1ayb5M=
 hanzo.ai/authz v1.10.50/go.mod h1:oR/xLqYQDehGMAwi8Y9c+83SPOCAXbYMVr0O636o+YE=
+hanzo.ai/authz v1.10.51-0.20261220101423-a40996970c84 h1:rzSdHVksl7y3s9PppsnzkMjXXoemomYN4TZGPMVRbZ8=
+hanzo.ai/authz v1.10.51-0.20261220101423-a40996970c84/go.mod h1:oR/xLqYQDehGMAwi8Y9c+83SPOCAXbYMVr0O636o+YE=
 hanzo.ai/cek v0.2.12 h1:CNoIOoknaZZL+GZB0ifOEsUNXKpRUWSU66q1amkGjzg=
 hanzo.ai/cek v0.2.12/go.mod h1:Jgsrv7up9Bnsx4wqRMBrKr00TiK1dXUPDzk+fgH3p00=
 hanzo.ai/csqlite v0.1.4 h1:ER196WW41jGKnvZHQa70B5dZnIknPGbThzuHHCVjpFA=
