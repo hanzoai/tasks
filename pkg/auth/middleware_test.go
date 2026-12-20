@@ -4,17 +4,13 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
+	"crypto/mldsa"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-
-	"encoding/base64"
-	"math/big"
 
 	"github.com/golang-jwt/jwt/v5"
 	"hanzo.ai/authz"
@@ -25,9 +21,9 @@ import (
 // It signs with golang-jwt — the library IAM SIGNS with and hanzoai/authz verifies
 // with. Minting with a different library than the one under test is how a test comes
 // to certify a reader nobody runs.
-func signedToken(t *testing.T, key *rsa.PrivateKey, kid string, claims jwt.Claims) string {
+func signedToken(t *testing.T, key *mldsa.PrivateKey, kid string, claims jwt.Claims) string {
 	t.Helper()
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, claims)
 	tok.Header["kid"] = kid
 	raw, err := tok.SignedString(key)
 	if err != nil {
@@ -54,13 +50,9 @@ func iamClaims(owner, sub, email, project string, exp time.Time) *authz.Claims {
 const testIssuer = "https://hanzo.id"
 
 // jwksServer hosts a JWKS for the given key+kid, mirroring hanzo.id.
-func jwksServer(t *testing.T, key *rsa.PrivateKey, kid string) *httptest.Server {
+func jwksServer(t *testing.T, key *mldsa.PrivateKey, kid string) *httptest.Server {
 	t.Helper()
-	jwks := map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
-		"n": base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes()),
-		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes()),
-	}}}
+	jwks := map[string]any{"keys": []authz.JWK{authz.PublicJWK(kid, key.PublicKey())}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(jwks)
@@ -70,7 +62,7 @@ func jwksServer(t *testing.T, key *rsa.PrivateKey, kid string) *httptest.Server 
 }
 
 func TestRequireIdentity_StripsClientHeaders_RejectsWithoutToken(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +104,7 @@ func TestRequireIdentity_StripsClientHeaders_RejectsWithoutToken(t *testing.T) {
 }
 
 func TestRequireIdentity_ValidJWT_WritesHeaders(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +196,7 @@ func TestAccessorsEmptyContext(t *testing.T) {
 }
 
 func TestRequireIdentity_BadJWT_RequireTrue_Rejects(t *testing.T) {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key, _ := authz.GenerateKey()
 	js := jwksServer(t, key, "kid-1")
 	v := NewValidator(JWTConfig{JWKSURL: js.URL, Issuer: "https://hanzo.id"})
 
@@ -219,7 +211,7 @@ func TestRequireIdentity_BadJWT_RequireTrue_Rejects(t *testing.T) {
 }
 
 func TestRequireIdentity_WrongIssuer_Rejects(t *testing.T) {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key, _ := authz.GenerateKey()
 	js := jwksServer(t, key, "kid-1")
 	v := NewValidator(JWTConfig{JWKSURL: js.URL, Issuer: "https://hanzo.id"})
 
@@ -245,7 +237,7 @@ func TestRequireIdentity_WrongIssuer_Rejects(t *testing.T) {
 // identity itself (its ingress routes straight to the Service), so nothing upstream
 // was deleting them either.
 func TestRequireIdentity_StripsTheWholeEstateSet(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +294,7 @@ func TestRequireIdentity_StripsTheWholeEstateSet(t *testing.T) {
 // had no machine predicate at all and would have written its `owner` as the org while
 // letting a forged X-User-IsAdmin ride through untouched.
 func TestRequireIdentity_AdminOrgMachineCarriesNoAuthority(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +333,7 @@ func TestRequireIdentity_AdminOrgMachineCarriesNoAuthority(t *testing.T) {
 // issuer must not become a trusted one — a token carrying no `iss` would match it.
 // The verifier is built from the same code path production uses.
 func TestIssuerAllowlistDropsEmptyEntries(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +361,7 @@ func TestIssuerAllowlistDropsEmptyEntries(t *testing.T) {
 
 // A brand this tasksd fronts is admitted by configuration.
 func TestWhiteLabelIssuerIsAdmitted(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +396,7 @@ func TestWhiteLabelIssuerIsAdmitted(t *testing.T) {
 // of the signed membership set now, and there is no fallback: a token that does not
 // state the subject's org gets none.
 func TestRequireIdentity_NoMembershipSetIsRefused(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +425,7 @@ func TestRequireIdentity_NoMembershipSetIsRefused(t *testing.T) {
 // TASKSD_WHITELABEL_ISSUERS names https://hanzo.ai trusts both, each exactly, and never an
 // organization's own issuer, which sits one path segment under hanzo.ai.
 func TestBothPlatformIssuersAreAdmittedAndAnOrgsIsNot(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}

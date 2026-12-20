@@ -29,7 +29,7 @@ Create (or verify) the following application in Hanzo IAM:
     Grant Types:      authorization_code, refresh_token
     Response Types:   code
     Token Format:     JWT
-    Signing Method:   RS256
+    Signing Method:   ML-DSA-65
 
   Redirect URIs:
     https://tasks.hanzo.ai/auth/sso/callback

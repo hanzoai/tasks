@@ -3,7 +3,7 @@
 // Proves the exact property social's cutover depends on: the TS worker/client
 // run durable work against an IDENTITY-GATED tasksd (RequireIdentity), auth'd by
 // an IAM bearer that rides every JSON RPC as auth_token. Boots a real tasksd
-// with a local RS256 JWKS. Skipped unless TASKSD_BIN points at a built binary:
+// with a local ML-DSA-65 JWKS. Skipped unless TASKSD_BIN points at a built binary:
 //
 //   go build -o /tmp/tasksd ./cmd/tasksd
 //   TASKSD_BIN=/tmp/tasksd npx vitest run test/gated.integration.test.ts
@@ -66,8 +66,8 @@ suite("gated tasksd — IAM bearer over ZAP", () => {
   let token = "";
 
   beforeAll(async () => {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-    const jwk = { ...(publicKey.export({ format: "jwk" }) as object), kid, alg: "RS256", use: "sig" };
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ml-dsa-65");
+    const jwk = { ...(publicKey.export({ format: "jwk" }) as object), kid, use: "sig" };
 
     const jwksPort = await freePort();
     jwks = http.createServer((_req, res) => {
@@ -76,13 +76,13 @@ suite("gated tasksd — IAM bearer over ZAP", () => {
     });
     await new Promise<void>((r) => jwks.listen(jwksPort, "127.0.0.1", r));
 
-    // Mint an owner-claimed RS256 JWT — the shape hanzo.id issues.
-    const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid }));
+    // Mint an owner-claimed ML-DSA-65 JWT — the shape hanzo.id issues.
+    const header = b64url(JSON.stringify({ alg: "ML-DSA-65", typ: "JWT", kid }));
     const payload = b64url(
       JSON.stringify({ iss: issuer, sub: "u1", owner, exp: Math.floor(Date.now() / 1000) + 3600 }),
     );
     const signingInput = `${header}.${payload}`;
-    const sig = crypto.sign("RSA-SHA256", Buffer.from(signingInput), privateKey);
+    const sig = crypto.sign(null, Buffer.from(signingInput), privateKey);
     token = `${signingInput}.${b64url(sig)}`;
 
     zapPort = await freePort();

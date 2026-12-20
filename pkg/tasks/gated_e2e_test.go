@@ -4,17 +4,13 @@ package tasks_test
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
+	"crypto/mldsa"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"encoding/base64"
-	"math/big"
 
 	"github.com/golang-jwt/jwt/v5"
 	"hanzo.ai/authz"
@@ -43,13 +39,9 @@ func gatedHello(ctx workflow.Context, name string) (string, error) {
 }
 
 // gatedJWKS hosts a JWKS for key+kid, mirroring hanzo.id's signing surface.
-func gatedJWKS(t *testing.T, key *rsa.PrivateKey, kid string) *httptest.Server {
+func gatedJWKS(t *testing.T, key *mldsa.PrivateKey, kid string) *httptest.Server {
 	t.Helper()
-	set := map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
-		"n": base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes()),
-		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes()),
-	}}}
+	set := map[string]any{"keys": []authz.JWK{authz.PublicJWK(kid, key.PublicKey())}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(set)
@@ -61,7 +53,7 @@ func gatedJWKS(t *testing.T, key *rsa.PrivateKey, kid string) *httptest.Server {
 // gatedSign issues a JWT for a PERSON in owner, the shape hanzo.id mints: the
 // home-org membership set is present, which is what marks the principal human. It
 // signs with golang-jwt, the library IAM signs with and hanzoai/authz verifies with.
-func gatedSign(t *testing.T, key *rsa.PrivateKey, kid, issuer, owner string) string {
+func gatedSign(t *testing.T, key *mldsa.PrivateKey, kid, issuer, owner string) string {
 	t.Helper()
 	claims := &authz.Claims{
 		Owner:             owner,
@@ -72,7 +64,7 @@ func gatedSign(t *testing.T, key *rsa.PrivateKey, kid, issuer, owner string) str
 	claims.Subject = "u1"
 	claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
 
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, claims)
 	tok.Header["kid"] = kid
 	raw, err := tok.SignedString(key)
 	if err != nil {
@@ -89,7 +81,7 @@ func TestE2E_ServeGated_DurableWorkflow_RequiresIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
