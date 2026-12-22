@@ -20,8 +20,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/hanzoai/pgx/v5"
+	"github.com/hanzoai/pgx/v5/stdlib"
 
 	hanzosqlite "hanzo.ai/sqlite"
 )
