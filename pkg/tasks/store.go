@@ -40,7 +40,7 @@ type backend interface {
 	every(ctx context.Context, prefix string, fn func(p Principal, key string, body []byte) error) error
 	tenants(ctx context.Context) ([]Principal, error)
 	reclaim(ctx context.Context, p Principal, ns string, rebuild bool) error
-	enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error)
+	enqueueActivity(ctx context.Context, p Principal, ns, idemKey, other string, build storepkg.ActivityBuilder) (storepkg.ActivityEnqueueResult, error)
 	claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error)
 	mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error)
 	reapExpiredActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
@@ -283,10 +283,17 @@ func (f files) reclaim(ctx context.Context, p Principal, ns string, rebuild bool
 	return sh.Reclaim(ctx, rebuild)
 }
 
-func (f files) enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error) {
+func (f files) enqueueActivity(ctx context.Context, p Principal, ns, idemKey, other string, build storepkg.ActivityBuilder) (storepkg.ActivityEnqueueResult, error) {
 	sh, err := f.mgr.Get(ctx, p, ns)
 	if err != nil {
 		return storepkg.ActivityEnqueueResult{}, err
+	}
+	if other != "" {
+		peer, err := f.mgr.Get(ctx, p, other)
+		if err != nil {
+			return storepkg.ActivityEnqueueResult{}, err
+		}
+		return sh.EnqueueActivityInPair(ctx, peer, idemKey, build)
 	}
 	return sh.EnqueueActivity(ctx, idemKey, build)
 }
@@ -415,7 +422,10 @@ func (d shared) tenants(ctx context.Context) ([]Principal, error) { return d.sh.
 
 func (d shared) reclaim(context.Context, Principal, string, bool) error { return nil }
 
-func (d shared) enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error) {
+func (d shared) enqueueActivity(ctx context.Context, p Principal, ns, idemKey, other string, build storepkg.ActivityBuilder) (storepkg.ActivityEnqueueResult, error) {
+	if other != "" {
+		return d.sh.EnqueueActivityInPair(ctx, p, idemKey, other, build)
+	}
 	return d.sh.EnqueueActivity(ctx, p, idemKey, build)
 }
 
