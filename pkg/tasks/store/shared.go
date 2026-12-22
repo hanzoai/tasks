@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/hanzoai/pgx/v5/stdlib"
 )
 
 // Shared keeps every tenant's rows in the tables of ONE database that several
@@ -211,7 +211,12 @@ func postgres(db *sql.DB) bool {
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t != nil && strings.HasPrefix(t.PkgPath(), "github.com/jackc/pgx/")
+	if t == nil {
+		return false
+	}
+	pkg := t.PkgPath()
+	return strings.HasPrefix(pkg, "github.com/hanzoai/pgx/") ||
+		strings.HasPrefix(pkg, "github.com/jackc/pgx/")
 }
 
 func (s *Shared) schema() []string {
