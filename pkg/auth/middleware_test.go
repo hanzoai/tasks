@@ -120,7 +120,7 @@ func TestRequireIdentity_ValidJWT_WritesHeaders(t *testing.T) {
 	v := NewValidator(JWTConfig{JWKSURL: js.URL, Issuer: "https://hanzo.id", TTL: time.Minute})
 
 	tok := signedToken(t, key, "kid-1",
-		iamClaims("hanzo", "user-123", "z@hanzo.ai", "acme-app", time.Now().Add(time.Hour)))
+		iamClaims("acme", "user-123", "member@example.com", "acme-app", time.Now().Add(time.Hour)))
 
 	var gotOrg, gotProject, gotUser, gotEmail string
 	var headerOrg, headerProject, headerUser, headerEmail string
@@ -149,10 +149,10 @@ func TestRequireIdentity_ValidJWT_WritesHeaders(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("want 200; got %d body=%q", rec.Code, rec.Body.String())
 	}
-	if gotOrg != "hanzo" || gotProject != "acme-app" || gotUser != "user-123" || gotEmail != "z@hanzo.ai" {
+	if gotOrg != "acme" || gotProject != "acme-app" || gotUser != "user-123" || gotEmail != "member@example.com" {
 		t.Fatalf("ctx mismatch: org=%q project=%q user=%q email=%q", gotOrg, gotProject, gotUser, gotEmail)
 	}
-	if headerOrg != "hanzo" || headerProject != "acme-app" || headerUser != "user-123" || headerEmail != "z@hanzo.ai" {
+	if headerOrg != "acme" || headerProject != "acme-app" || headerUser != "user-123" || headerEmail != "member@example.com" {
 		t.Fatalf("headers not written from JWT: org=%q project=%q user=%q email=%q", headerOrg, headerProject, headerUser, headerEmail)
 	}
 }
@@ -266,7 +266,7 @@ func TestRequireIdentity_StripsTheWholeEstateSet(t *testing.T) {
 	}
 	// An ordinary member: entitled to none of the authority headers.
 	req.Header.Set(HeaderAuthorization, "Bearer "+signedToken(t, key, "kid-1",
-		iamClaims("hanzo", "user-123", "z@hanzo.ai", "", time.Now().Add(time.Hour))))
+		iamClaims("acme", "user-123", "member@example.com", "", time.Now().Add(time.Hour))))
 
 	rec := httptest.NewRecorder()
 	RequireIdentity(v, true)(next).ServeHTTP(rec, req)
@@ -289,11 +289,11 @@ func TestRequireIdentity_StripsTheWholeEstateSet(t *testing.T) {
 		}
 	}
 	// What the token DID earn is re-written, so the strip is not just deletion.
-	if seen[authz.HeaderOrg] != "hanzo" {
-		t.Errorf("%s = %q, want hanzo", authz.HeaderOrg, seen[authz.HeaderOrg])
+	if seen[authz.HeaderOrg] != "acme" {
+		t.Errorf("%s = %q, want acme", authz.HeaderOrg, seen[authz.HeaderOrg])
 	}
-	if seen[authz.HeaderUserOwner] != "hanzo" {
-		t.Errorf("%s = %q, want hanzo", authz.HeaderUserOwner, seen[authz.HeaderUserOwner])
+	if seen[authz.HeaderUserOwner] != "acme" {
+		t.Errorf("%s = %q, want acme", authz.HeaderUserOwner, seen[authz.HeaderUserOwner])
 	}
 }
 
@@ -457,5 +457,31 @@ func TestBothPlatformIssuersAreAdmittedAndAnOrgsIsNot(t *testing.T) {
 		if _, err := v.VerifyRaw(token(iss)); err == nil {
 			t.Errorf("iss %s was trusted", iss)
 		}
+	}
+}
+
+// A signed membership alone cannot open a platform organization.
+// A spoofed header must not turn the refused token into a tenant.
+func TestRequireIdentity_PlatformMembershipAloneIsInsufficient(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := jwksServer(t, key, "kid-1")
+	v := NewValidator(JWTConfig{JWKSURL: js.URL, Issuer: testIssuer})
+	claims := iamClaims("hanzo", "user-123", "member@example.com", "", time.Now().Add(time.Hour))
+	tok := signedToken(t, key, "kid-1", claims)
+	if _, err := v.VerifyRaw(tok); err != nil {
+		t.Fatalf("fixture must have a valid signature: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/tasks/foo", nil)
+	req.Header.Set(HeaderAuthorization, "Bearer "+tok)
+	req.Header.Set(HeaderOrgID, "acme")
+	rec := httptest.NewRecorder()
+	RequireIdentity(v, true)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unentitled request reached the handler")
+	})).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("got %d, want 401", rec.Code)
 	}
 }

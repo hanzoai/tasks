@@ -292,7 +292,7 @@ func TestPurge_KeepFinishedKeepsARunPastItsRetention(t *testing.T) {
 	ctx := context.Background()
 	closedLongAgo := func(t *testing.T, keep bool) (*Embedded, string) {
 		t.Helper()
-		emb, err := Embed(ctx, EmbedConfig{Address: t.TempDir() + "/e.sock", DataDir: t.TempDir(), KeepFinished: keep})
+		emb, err := Embed(ctx, EmbedConfig{Address: testSocketPath(t), DataDir: t.TempDir(), KeepFinished: keep})
 		if err != nil {
 			t.Fatal(err)
 		}

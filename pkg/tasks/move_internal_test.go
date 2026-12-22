@@ -17,7 +17,7 @@ func TestMoveFiles_RestartsOverTheRemainsOfItsOwn(t *testing.T) {
 	dbtest.Engines(t, func(t *testing.T, open dbtest.Open) {
 		ctx := context.Background()
 		dir := t.TempDir()
-		files, err := Embed(ctx, EmbedConfig{Address: t.TempDir() + "/f.sock", DataDir: dir})
+		files, err := Embed(ctx, EmbedConfig{Address: testSocketPath(t), DataDir: dir})
 		if err != nil {
 			t.Fatal(err)
 		}
