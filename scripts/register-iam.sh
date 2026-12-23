@@ -41,7 +41,6 @@ Create (or verify) the following application in Hanzo IAM:
 
   JWKS endpoint (for server-side validation):
     https://hanzo.id/v1/iam/.well-known/jwks
-    In-cluster: http://iam.hanzo.svc/v1/iam/.well-known/jwks
 
 After creating the application:
 
