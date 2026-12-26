@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,10 +18,9 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
-
-	"strings"
 
 	"hanzo.ai/authz/edge"
 	"hanzo.ai/tasks/pkg/auth"
@@ -31,6 +31,7 @@ import (
 	"hanzo.ai/tasks/pkg/tasks/routing"
 	"hanzo.ai/tasks/pkg/tasks/store"
 	tasksui "hanzo.ai/tasks/ui"
+	zaptransport "zap-proto.io/go/transport"
 )
 
 // masterKeyEnv supplies the 32-byte root key every shard is encrypted
@@ -76,7 +77,9 @@ func main() {
 		return
 	}
 	var (
-		zapAddr    = flag.String("zap", envStr("TASKS_ZAP_ADDR", ":9999"), "ZAP listen address: a host:port, or a path to bind a unix socket")
+		zapAddr    = flag.String("zap", envStr("TASKS_ZAP_ADDR", ":9999"), "ZAP listen address: a host:port (optional zap+pq://), or a path to bind a unix socket")
+		pqTLSDir   = flag.String("pq-tls-dir", envStr("HANZO_PQ_TLS_DIR", ""), "Directory containing Pure-PQ mTLS 1.3 bundle ({tls.crt,tls.key,ca.crt}); defaults to /etc/hanzo/pq-zap-tls when present")
+		requirePQ  = flag.Bool("require-pq", envBool("TASKSD_REQUIRE_PQ", envBool("HANZO_ZAP_REQUIRE_PQ", false)), "Fail closed if Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) credentials are unavailable on TCP ZAP")
 		httpAddr   = flag.String("http", envStr("TASKS_HTTP_ADDR", ":7243"), "HTTP listen address (UI + healthz)")
 		dataDir    = flag.String("data", envStr("TASKSD_DATA_DIR", envStr("TASKS_DATA_DIR", "./tasks-data")), "Tasks persistence directory")
 		ns         = flag.String("namespace", envStr("TASKS_NAMESPACE", "default"), "Default namespace")
@@ -114,10 +117,21 @@ func main() {
 		os.Exit(1)
 	}
 
+	var pqTLS *tls.Config
+	if *pqTLSDir != "" {
+		pqTLS, err = zaptransport.LoadPQTLSFromDir(*pqTLSDir)
+		if err != nil {
+			logger.Error("pure-pq tls", "dir", *pqTLSDir, "err", err)
+			os.Exit(1)
+		}
+	}
+
 	srv, err := tasks.Embed(ctx, tasks.EmbedConfig{
 		DataDir:         *dataDir,
 		MasterKey:       master,
 		Address:         *zapAddr,
+		TLS:             pqTLS,
+		RequirePurePQ:   *requirePQ,
 		Namespace:       *ns,
 		Logger:          logger,
 		JWTValidator:    validator,

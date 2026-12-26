@@ -7,12 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // dispatcher owns the worker subscription state, pending task queues,
@@ -458,55 +459,30 @@ func newRandID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// ── delivery body encoders ──────────────────────────────────────────
-
-type workflowTaskDeliveryJSON struct {
-	TaskToken        string `json:"task_token"`
-	WorkflowID       string `json:"workflow_id"`
-	RunID            string `json:"run_id"`
-	WorkflowTypeName string `json:"workflow_type_name"`
-	// History is the run's full event-sourced history (JSON array of
-	// HistoryEvent) that the worker replays. The dispatcher ships whatever
-	// bytes the engine enqueued; the engine builds it from the wfh/ log.
-	History string `json:"history,omitempty"`
-}
-
-type activityTaskDeliveryJSON struct {
-	TaskToken             string `json:"task_token"`
-	WorkflowID            string `json:"workflow_id"`
-	RunID                 string `json:"run_id"`
-	ActivityID            string `json:"activity_id"`
-	ActivityTypeName      string `json:"activity_type_name"`
-	Input                 string `json:"input,omitempty"`
-	ScheduledTimeMs       int64  `json:"scheduled_time_ms"`
-	StartToCloseTimeoutMs int64  `json:"start_to_close_timeout_ms,omitempty"`
-	HeartbeatTimeoutMs    int64  `json:"heartbeat_timeout_ms,omitempty"`
-}
+// ── native binary ZAP delivery body encoders ────────────────────────
 
 func encodeWorkflowTaskDelivery(t *pendingWorkflowTask) []byte {
-	b, _ := json.Marshal(workflowTaskDeliveryJSON{
-		TaskToken:        string(t.token),
+	return client.EncodeWorkflowTaskDelivery(&client.WorkflowTask{
+		TaskToken:        t.token,
 		WorkflowID:       t.workflowID,
 		RunID:            t.runID,
 		WorkflowTypeName: t.workflowType,
-		History:          string(t.input),
+		History:          t.input,
 	})
-	return b
 }
 
 func encodeActivityTaskDelivery(t *pendingActivityTask) []byte {
-	b, _ := json.Marshal(activityTaskDeliveryJSON{
-		TaskToken:             string(t.token),
+	return client.EncodeActivityTaskDelivery(&client.ActivityTask{
+		TaskToken:             t.token,
 		WorkflowID:            t.workflowID,
 		RunID:                 t.runID,
 		ActivityID:            t.activityID,
 		ActivityTypeName:      t.activityType,
-		Input:                 string(t.input),
+		Input:                 t.input,
 		ScheduledTimeMs:       t.scheduledAt.UnixMilli(),
 		StartToCloseTimeoutMs: t.startToCloseMs,
 		HeartbeatTimeoutMs:    t.heartbeatMs,
 	})
-	return b
 }
 
 // ── server-push opcodes (declared here so engine + embed agree) ─────
@@ -534,19 +510,11 @@ const (
 // a 503-class condition; there is no engine-side fallback.
 var ErrNoWorkersSubscribed = fmt.Errorf("no workers subscribed to task queue")
 
-// ── cancel push ─────────────────────────────────────────────────────
+// ── cancel push (native binary ZAP) ─────────────────────────────────
 
-type cancelRequestDeliveryJSON struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id"`
-	Reason     string `json:"reason,omitempty"`
-	Identity   string `json:"identity,omitempty"`
-}
-
-// PushCancelRequest pushes OpcodeDeliverCancelRequest to every worker
-// subscribed to the workflow's task queue. Returns the number of peers
-// notified. Caller holds no engine lock.
+// PushCancelRequest pushes OpcodeDeliverCancelRequest as a native binary ZAP
+// frame to every worker subscribed to the workflow's task queue. Returns the
+// number of peers notified. Caller holds no engine lock.
 func (d *dispatcher) PushCancelRequest(ns, queue, workflowID, runID, reason, identity string) int {
 	d.mu.Lock()
 	subs := append([]*subscription(nil), d.subs[subKey{ns, queue, kindWorkflow}]...)
@@ -555,7 +523,7 @@ func (d *dispatcher) PushCancelRequest(ns, queue, workflowID, runID, reason, ide
 	if send == nil || len(subs) == 0 {
 		return 0
 	}
-	body, _ := json.Marshal(cancelRequestDeliveryJSON{
+	body := client.EncodeCancelRequestDelivery(OpcodeDeliverCancelRequest, client.CancelRequestDelivery{
 		Namespace:  ns,
 		WorkflowID: workflowID,
 		RunID:      runID,
@@ -578,16 +546,7 @@ func (d *dispatcher) HasSubscribers(ns, queue string, kind taskKind) bool {
 	return len(d.subs[subKey{ns, queue, kind}]) > 0
 }
 
-// ── query push / respond ───────────────────────────────────────────
-
-type queryDeliveryJSON struct {
-	Token      string `json:"token"`
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id"`
-	QueryType  string `json:"query_type"`
-	Args       []byte `json:"args,omitempty"`
-}
+// ── query push / respond (native binary ZAP) ───────────────────────
 
 type pendingQuery struct {
 	resCh chan queryResponse
@@ -641,7 +600,7 @@ func (d *dispatcher) PushQuery(ns, queue, workflowID, runID, queryType string, a
 		d.mu.Unlock()
 		return "", nil, fmt.Errorf("dispatcher send not wired")
 	}
-	body, _ := json.Marshal(queryDeliveryJSON{
+	body := client.EncodeQueryDelivery(OpcodeDeliverQuery, client.QueryDelivery{
 		Token:      token,
 		Namespace:  ns,
 		WorkflowID: workflowID,

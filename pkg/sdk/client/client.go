@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,11 +58,11 @@ const (
 //	field 8: Uint32 — status code (0 / 200 success; other = error)
 //	field 12: Bytes — error detail (human-readable, only on non-zero status)
 const (
-	envelopeBody   = 0
-	envelopeStatus = 8
-	envelopeError  = 12
-
-	envelopeObjectSize = 24
+	envelopeBody       = EnvelopeBody
+	envelopeStatus     = EnvelopeStatus
+	envelopeError      = EnvelopeError
+	envelopeAuthToken  = EnvelopeAuthToken
+	envelopeObjectSize = EnvelopeObjectSize
 )
 
 // Transport is the request/response abstraction used by Client for
@@ -245,7 +247,7 @@ func Dial(opts Options) (Client, error) {
 		if opts.Address == "" {
 			return nil, errors.New("hanzo/tasks/client: Options.Address is required when no Transport is injected")
 		}
-		zt, err := newZAPTransport(opts.Address, opts.DialTimeout, id, opts.Token)
+		zt, err := newZAPTransport(opts.Address, opts.DialTimeout, id, opts.Token, opts.TLS, opts.RequirePurePQ)
 		if err != nil {
 			return nil, err
 		}
@@ -359,7 +361,15 @@ type zapTransport struct {
 	token TokenSource
 }
 
-func newZAPTransport(addr string, dialTimeout time.Duration, nodeID string, token TokenSource) (*zapTransport, error) {
+func newZAPTransport(addr string, dialTimeout time.Duration, nodeID string, token TokenSource, tlsExplicit *tls.Config, requirePQ bool) (*zapTransport, error) {
+	dialAddr, mustPQ, err := ParseZAPAddress(addr, requirePQ)
+	if err != nil {
+		return nil, fmt.Errorf("zap address %s: %w", addr, err)
+	}
+	tlsCfg, err := ResolveClientPQTLS(tlsExplicit, dialAddr, mustPQ)
+	if err != nil {
+		return nil, fmt.Errorf("zap tls %s: %w", addr, err)
+	}
 	if nodeID == "" {
 		nodeID = "hanzo-tasks-sdk"
 	}
@@ -376,12 +386,13 @@ func newZAPTransport(addr string, dialTimeout time.Duration, nodeID string, toke
 		ServiceType: "_tasks._tcp",
 		Logger:      slog.Default(),
 		NoDiscovery: true,
+		TLS:         tlsCfg,
 	})
-	if err := node.ConnectDirect(addr); err != nil {
+	if err := node.ConnectDirect(dialAddr); err != nil {
 		node.Stop()
-		return nil, fmt.Errorf("zap connect %s: %w", addr, err)
+		return nil, fmt.Errorf("zap connect %s: %w", dialAddr, err)
 	}
-	peer := addr
+	peer := dialAddr
 	if peers := node.Peers(); len(peers) > 0 {
 		peer = peers[0]
 	}
@@ -402,39 +413,28 @@ func isFramedZAP(body []byte) bool {
 	return len(body) >= len(zapMagic) && string(body[:len(zapMagic)]) == string(zapMagic)
 }
 
-// injectAuthToken merges auth_token into a JSON-object request body so an
-// identity-gated frontend's scope() can validate the caller. Every JSON-body
-// opcode (client lifecycle RPCs + worker Subscribe) flows through here; binary
-// respond frames are short-circuited by isFramedZAP in Call.
-func injectAuthToken(jsonBody []byte, tok string) ([]byte, error) {
-	m := map[string]json.RawMessage{}
-	if len(jsonBody) > 0 {
-		if err := json.Unmarshal(jsonBody, &m); err != nil {
-			return nil, fmt.Errorf("hanzo/tasks: cannot attach auth_token to non-object body: %w", err)
-		}
-	}
-	tb, err := json.Marshal(tok)
-	if err != nil {
-		return nil, err
-	}
-	m["auth_token"] = tb
-	return json.Marshal(m)
-}
-
 func (t *zapTransport) Call(ctx context.Context, opcode uint16, body []byte) ([]byte, error) {
-	if t.token != nil && !isFramedZAP(body) {
-		tok, terr := t.token(ctx)
+	var tok string
+	if t.token != nil {
+		var terr error
+		tok, terr = t.token(ctx)
 		if terr != nil {
 			return nil, fmt.Errorf("hanzo/tasks: obtain auth token: %w", terr)
 		}
+	}
+	var frame []byte
+	var err error
+	if isFramedZAP(body) {
 		if tok != "" {
-			body, terr = injectAuthToken(body, tok)
-			if terr != nil {
-				return nil, terr
+			body, err = AttachBinaryAuthToken(opcode, body, tok)
+			if err != nil {
+				return nil, err
 			}
 		}
+		frame, err = FrameBody(opcode, body)
+	} else {
+		frame, err = EncodeEnvelopeWithAuth(opcode, body, tok)
 	}
-	frame, err := FrameBody(opcode, body)
 	if err != nil {
 		return nil, err
 	}
@@ -456,35 +456,33 @@ func (t *zapTransport) Call(ctx context.Context, opcode uint16, body []byte) ([]
 
 // FrameBody returns a complete ZAP frame with opcode in the high byte
 // of the flags. If body is already a framed ZAP object (worker path),
-// FrameBody re-stamps the flags to the given opcode. If body is raw
-// payload bytes (user-facing RPC path), FrameBody wraps body in the
-// client envelope declared by envelopeBody / envelopeStatus /
-// envelopeError.
+// FrameBody re-stamps the high byte to opcode while preserving any
+// low-byte wire flags (e.g. FlagNativeBinary). If body is raw payload
+// bytes (user-facing RPC path), FrameBody wraps body in the client
+// envelope declared by envelopeBody / envelopeStatus / envelopeError.
 //
 // Exported so that pkg/sdk/inproc can produce the same on-the-wire
 // shape as the network transport before handing the parsed message to
 // the frontend's dispatch table.
 func FrameBody(opcode uint16, body []byte) ([]byte, error) {
 	if len(body) >= 8 && string(body[:len(zapMagic)]) == string(zapMagic) {
-		// Already a ZAP frame. Copy and re-stamp the flags so the
-		// opcode the caller passed is authoritative.
+		// Already a ZAP frame. Copy and re-stamp opcode in the high byte
+		// while preserving low-byte wire flags (FlagNativeBinary, etc.).
 		out := make([]byte, len(body))
 		copy(out, body)
 		// Layout (little-endian): Magic[0..3] Version[4..5] Flags[6..7].
-		flags := uint16(opcode) << 8
-		out[6] = byte(flags & 0xFF)
-		out[7] = byte(flags >> 8)
+		low := binary.LittleEndian.Uint16(out[6:8]) & 0x00FF
+		flags := (opcode << 8) | low
+		binary.LittleEndian.PutUint16(out[6:8], flags)
 		return out, nil
 	}
 	return encodeEnvelope(opcode, body)
 }
 
-// Handle registers a luxfi/zap.Handler that decodes the envelope body
-// from incoming frames on opcode and forwards it to fn. The handler
-// returns an empty 200 envelope so the server's Send completes; the
-// payload travels in a one-way fashion (worker consumes, server moves
-// on). Calling Handle on the same opcode twice replaces the previous
-// callback (zap.Node.Handle is last-write-wins).
+// Handle registers a luxfi/zap.Handler that forwards incoming server-pushed
+// deliveries to fn. Native binary ZAP frames (FlagNativeBinary) are passed
+// verbatim so the worker transport decodes zero-copy; legacy JSON envelopes
+// unwrap envelopeBody. The handler returns an empty 200 envelope ack.
 func (t *zapTransport) Handle(opcode uint16, fn func(from string, body []byte)) {
 	if t == nil || t.node == nil || fn == nil {
 		return
@@ -493,18 +491,19 @@ func (t *zapTransport) Handle(opcode uint16, fn func(from string, body []byte)) 
 		fmt.Fprintf(os.Stderr, "WORKER Handle register opcode=0x%04x\n", opcode)
 	}
 	t.node.Handle(opcode, func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-		root := msg.Root()
-		body := root.Bytes(envelopeBody)
+		var src []byte
+		if IsNativeBinary(msg) {
+			src = msg.Bytes()
+		} else {
+			src = msg.Root().Bytes(envelopeBody)
+		}
 		// Copy out — msg is owned by the receive loop.
-		payload := make([]byte, len(body))
-		copy(payload, body)
+		payload := make([]byte, len(src))
+		copy(payload, src)
 		if dbgWorkerHandle {
-			fmt.Fprintf(os.Stderr, "WORKER Handle invoked opcode=0x%04x from=%s body_len=%d\n", opcode, from, len(payload))
+			fmt.Fprintf(os.Stderr, "WORKER Handle invoked opcode=0x%04x from=%s body_len=%d binary=%v\n", opcode, from, len(payload), IsNativeBinary(msg))
 		}
 		fn(from, payload)
-		// Reply with an empty 200 envelope so the server's Send
-		// path observes a clean ack (Call-style server pushes wait on
-		// a response; raw Send-style does not).
 		ackFrame, err := encodeEnvelope(opcode, nil)
 		if err != nil {
 			return nil, err

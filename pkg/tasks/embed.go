@@ -9,6 +9,7 @@ package tasks
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -41,10 +42,21 @@ type EmbedConfig struct {
 	// Address is where the ZAP listener binds. A filesystem path binds a
 	// unix socket — the right shape for service-to-service traffic that
 	// never leaves the host, and one that needs no port. Anything else is
-	// a host:port TCP address; "" → ":9999".
-	Address   string
-	Namespace string       // "" → "default"
-	Logger    *slog.Logger // nil → slog.Default()
+	// a host:port TCP address (optionally prefixed with zap+pq:// or
+	// zap+purepq:// to mandate Pure-PQ mTLS 1.3); "" → ":9999".
+	Address string
+	// TLS configures explicit Pure-PQ mTLS 1.3 credentials (MLKEM1024 +
+	// FIPS 204 ML-DSA-65 via zap-proto.io/go/transport) for TCP ZAP
+	// listeners. When nil on TCP, Embed auto-loads the canonical PQ bundle
+	// from /etc/hanzo/pq-zap-tls (or HANZO_PQ_TLS_DIR / HANZO_ZAP_TLS_*)
+	// if present. Ignored for unix sockets.
+	TLS *tls.Config
+	// RequirePurePQ fails closed on TCP listeners when Pure-PQ mTLS 1.3
+	// credentials are unavailable (equivalent to HANZO_ZAP_REQUIRE_PQ=true
+	// or TASKSD_REQUIRE_PQ=true or a zap+pq:// address).
+	RequirePurePQ bool
+	Namespace     string       // "" → "default"
+	Logger        *slog.Logger // nil → slog.Default()
 	// MasterKey is the 32-byte root key every shard is encrypted under.
 	// Each shard file gets a data-encryption key of its own, wrapped under
 	// a key the shard's tenant derives from this one, so rotating the
@@ -156,8 +168,18 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	listenAddr, mustPQ, err := client.ParseZAPAddress(cfg.Address, cfg.RequirePurePQ)
+	if err != nil {
+		return nil, fmt.Errorf("tasks.Embed: %w", err)
+	}
+	cfg.Address = listenAddr
+	cfg.RequirePurePQ = mustPQ
 	if err := checkAddress(cfg.Address); err != nil {
 		return nil, err
+	}
+	serverTLS, err := client.ResolveServerPQTLS(cfg.TLS, cfg.Address, cfg.RequirePurePQ)
+	if err != nil {
+		return nil, fmt.Errorf("tasks.Embed: %w", err)
 	}
 
 	var st *store
@@ -266,6 +288,7 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 		Address:     cfg.Address,
 		Logger:      cfg.Logger,
 		NoDiscovery: true,
+		TLS:         serverTLS,
 	})
 
 	// e holds the engine + every ZAP listener. Build it before wiring push so the
@@ -412,11 +435,20 @@ type walked struct {
 	walked map[string]bool
 }
 
-// wireSend builds a ZAP message for server-initiated push: the body is
-// wrapped in the same single-field envelope used by request/response
-// (status=0, error=""), with the opcode stamped in the frame's flag
-// high byte so the receiver dispatches on it.
+// wireSend builds a ZAP message for server-initiated push. If body is already
+// a native binary ZAP frame (e.g. from EncodeWorkflowTaskDelivery /
+// EncodeActivityTaskDelivery / EncodeCancelRequestDelivery / EncodeQueryDelivery),
+// it stamps opcode in the high byte while preserving FlagNativeBinary and parses
+// directly (zero envelope wrapping, zero JSON). Otherwise it wraps body in the
+// legacy single-field envelope.
 func wireSend(opcode uint16, body []byte) (*zap.Message, error) {
+	if client.IsFramedZAP(body) {
+		frame, err := client.FrameBody(opcode, body)
+		if err != nil {
+			return nil, err
+		}
+		return zap.Parse(frame)
+	}
 	b := zap.NewBuilder(envelopeObjectSize + len(body) + 32)
 	obj := b.StartObject(envelopeObjectSize)
 	obj.SetBytes(envelopeBody, body)
@@ -677,24 +709,44 @@ func (e *Embedded) ServeGated(ctx context.Context, addr string, validator *edge.
 	if e == nil {
 		return errors.New("tasks: ServeGated on nil Embedded")
 	}
+	return e.ServeGatedTLS(ctx, addr, validator, e.cfg.TLS)
+}
+
+// ServeGatedTLS is ServeGated with explicit Pure-PQ mTLS 1.3 credentials.
+// When tlsExplicit is nil on TCP, it auto-loads the canonical Pure-PQ bundle
+// via zap-proto.io/go/transport.LoadDefaultPQTLSIfPresent() and enforces
+// RequirePurePQ fail-closed when set on EmbedConfig, address scheme, or env.
+func (e *Embedded) ServeGatedTLS(ctx context.Context, addr string, validator *edge.Verifier, tlsExplicit *tls.Config) error {
+	if e == nil {
+		return errors.New("tasks: ServeGated on nil Embedded")
+	}
 	if validator == nil {
 		return errors.New("tasks: ServeGated requires a validator; refusing to expose durable execution ungated")
 	}
-	if err := checkAddress(addr); err != nil {
+	listenAddr, mustPQ, err := client.ParseZAPAddress(addr, e.cfg.RequirePurePQ)
+	if err != nil {
+		return fmt.Errorf("tasks: gated zap address %s: %w", addr, err)
+	}
+	if err := checkAddress(listenAddr); err != nil {
 		return err
+	}
+	serverTLS, err := client.ResolveServerPQTLS(tlsExplicit, listenAddr, mustPQ)
+	if err != nil {
+		return fmt.Errorf("tasks: gated zap tls on %s: %w", listenAddr, err)
 	}
 	n := zap.NewNode(zap.NodeConfig{
 		NodeID:      "tasks-embed-gated",
 		ServiceType: "_tasks._tcp",
-		Address:     addr,
+		Address:     listenAddr,
 		Logger:      e.cfg.Logger,
 		NoDiscovery: true,
+		TLS:         serverTLS,
 	})
 	for op, h := range zapHandlers(e.engine, e.cfg.Namespace, validator, true) {
 		n.Handle(op, h)
 	}
 	if err := n.Start(); err != nil {
-		return fmt.Errorf("tasks: gated zap start on %s: %w", addr, err)
+		return fmt.Errorf("tasks: gated zap start on %s: %w", listenAddr, err)
 	}
 	e.nodesMu.Lock()
 	e.nodes = append(e.nodes, n)
@@ -2150,15 +2202,14 @@ const (
 
 func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, requireID bool) map[uint16]zap.Handler {
 	envBody := func(v any) ([]byte, error) { return json.Marshal(v) }
-	// scope validates the request's auth_token and returns the
-	// org-scoped engine view. orgErr non-empty → caller authoritatively
-	// failed auth and wrap should return a 401 envelope without dispatching.
-	scope := func(ctx context.Context, req map[string]any) (en *engine, status uint32, errMsg string) {
+	// scopeToken validates an IAM bearer token and returns the org-scoped
+	// engine view. Shared by both native binary ZAP handlers and legacy JSON
+	// envelope handlers.
+	scopeToken := func(tok string) (en *engine, status uint32, errMsg string) {
 		if validator == nil {
 			// Dev / embedded path. No ZAP-side validation.
 			return rootEn, 0, ""
 		}
-		tok, _ := req["auth_token"].(string)
 		if tok == "" {
 			if requireID {
 				return nil, 401, "auth_token required"
@@ -2182,6 +2233,13 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		}
 		return rootEn.As(Org(org)), 0, ""
 	}
+	scope := func(msg *zap.Message, req map[string]any) (en *engine, status uint32, errMsg string) {
+		tok := client.DecodeEnvelopeAuthToken(msg)
+		if tok == "" {
+			tok, _ = req["auth_token"].(string)
+		}
+		return scopeToken(tok)
+	}
 	wrap := func(fn func(en *engine, req map[string]any) (any, uint32, string)) zap.Handler {
 		return func(ctx context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
 			req := map[string]any{}
@@ -2193,7 +2251,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 					}
 				}
 			}
-			en, st, em := scope(ctx, req)
+			en, st, em := scope(msg, req)
 			if em != "" {
 				return envelope(nil, st, em)
 			}
@@ -2203,7 +2261,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		}
 	}
 	// wrapPeer exposes the caller's peerID to the handler so subscription
-	// state can be keyed off it. Used by Subscribe / Schedule / Respond.
+	// state can be keyed off it. Used by legacy JSON Subscribe callers.
 	wrapPeer := func(fn func(en *engine, from string, req map[string]any) (any, uint32, string)) zap.Handler {
 		return func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
 			req := map[string]any{}
@@ -2215,7 +2273,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 					}
 				}
 			}
-			en, st, em := scope(ctx, req)
+			en, st, em := scope(msg, req)
 			if em != "" {
 				return envelope(nil, st, em)
 			}
@@ -2546,38 +2604,110 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 			return map[string]string{"status": "running"}, 200, ""
 		}),
 
-		// ── subscribe / deliver task plumbing ─────────────────────
-		OpcodeSubscribeWorkflowTasks: wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			q := strOr(req, "task_queue", str(req, "taskQueue"))
-			id, err := en.disp.Subscribe(from, ns, q, kindWorkflow)
-			if err != nil {
-				return nil, 400, err.Error()
+		// ── subscribe / deliver task plumbing (native binary ZAP + v1 JSON fallback) ──
+		OpcodeSubscribeWorkflowTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if client.IsNativeBinary(msg) {
+				req, err := client.DecodeSubscribeTasksRequest(msg)
+				if err != nil {
+					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
+				}
+				en, st, em := scopeToken(req.AuthToken)
+				if em != "" {
+					return client.EncodeSubscribeTasksResponse("", st, em)
+				}
+				ns := req.Namespace
+				if ns == "" {
+					ns = defaultNS
+				}
+				id, err := en.disp.Subscribe(from, ns, req.TaskQueue, kindWorkflow)
+				if err != nil {
+					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
+				}
+				ident := req.Identity
+				if ident == "" {
+					ident = from
+				}
+				en.workers.Register(Worker{
+					Identity: ident, Org: en.principal.Org, Namespace: ns, TaskQueue: req.TaskQueue,
+					SDKName: req.SDKName, SDKVersion: req.SDKVersion,
+				})
+				return client.EncodeSubscribeTasksResponse(id, 200, "")
 			}
-			en.workers.Register(Worker{
-				Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
-				SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
-			})
-			return map[string]string{"subscription_id": id}, 200, ""
-		}),
-		OpcodeSubscribeActivityTasks: wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			q := strOr(req, "task_queue", str(req, "taskQueue"))
-			id, err := en.disp.Subscribe(from, ns, q, kindActivity)
-			if err != nil {
-				return nil, 400, err.Error()
+			return wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
+				ns := strOr(req, "namespace", defaultNS)
+				q := strOr(req, "task_queue", str(req, "taskQueue"))
+				id, err := en.disp.Subscribe(from, ns, q, kindWorkflow)
+				if err != nil {
+					return nil, 400, err.Error()
+				}
+				en.workers.Register(Worker{
+					Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
+					SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
+				})
+				return map[string]string{"subscription_id": id}, 200, ""
+			})(ctx, from, msg)
+		},
+		OpcodeSubscribeActivityTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if client.IsNativeBinary(msg) {
+				req, err := client.DecodeSubscribeTasksRequest(msg)
+				if err != nil {
+					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
+				}
+				en, st, em := scopeToken(req.AuthToken)
+				if em != "" {
+					return client.EncodeSubscribeTasksResponse("", st, em)
+				}
+				ns := req.Namespace
+				if ns == "" {
+					ns = defaultNS
+				}
+				id, err := en.disp.Subscribe(from, ns, req.TaskQueue, kindActivity)
+				if err != nil {
+					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
+				}
+				ident := req.Identity
+				if ident == "" {
+					ident = from
+				}
+				en.workers.Register(Worker{
+					Identity: ident, Org: en.principal.Org, Namespace: ns, TaskQueue: req.TaskQueue,
+					SDKName: req.SDKName, SDKVersion: req.SDKVersion,
+				})
+				return client.EncodeSubscribeTasksResponse(id, 200, "")
 			}
-			en.workers.Register(Worker{
-				Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
-				SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
-			})
-			return map[string]string{"subscription_id": id}, 200, ""
-		}),
-		OpcodeUnsubscribeTasks: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			id := strOr(req, "subscription_id", str(req, "subscriptionId"))
-			en.disp.Unsubscribe(id)
-			return map[string]bool{"ok": true}, 200, ""
-		}),
+			return wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
+				ns := strOr(req, "namespace", defaultNS)
+				q := strOr(req, "task_queue", str(req, "taskQueue"))
+				id, err := en.disp.Subscribe(from, ns, q, kindActivity)
+				if err != nil {
+					return nil, 400, err.Error()
+				}
+				en.workers.Register(Worker{
+					Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
+					SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
+				})
+				return map[string]string{"subscription_id": id}, 200, ""
+			})(ctx, from, msg)
+		},
+		OpcodeUnsubscribeTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if client.IsNativeBinary(msg) {
+				subID, authTok, err := client.DecodeUnsubscribeTasksRequest(msg)
+				if err != nil {
+					return objectAck(0, err.Error(), 400)
+				}
+				en, st, em := scopeToken(authTok)
+				if em != "" {
+					return objectAck(0, em, st)
+				}
+				en.disp.Unsubscribe(subID)
+				return objectAck(0, "", 200)
+			}
+			return wrap(func(en *engine, req map[string]any) (any, uint32, string) {
+				id := strOr(req, "subscription_id", str(req, "subscriptionId"))
+				en.disp.Unsubscribe(id)
+				return map[string]bool{"ok": true}, 200, ""
+			})(ctx, from, msg)
+		},
 
 		// ── responses (object-field frames, see client/worker_transport.go) ──
 		// respondWorkflow / respondActivity bypass scope — the caller's
@@ -2595,23 +2725,47 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		// so there is no mid-episode ScheduleActivity RPC (0x006B retired).
 		//
 		// 0x006D — child workflows ship in a follow-up.
-		client.OpcodeStartChildWorkflow: wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
-			return nil, 501, "start_child_workflow: not yet implemented"
-		}),
+		client.OpcodeStartChildWorkflow: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if client.IsNativeBinary(msg) {
+				return objectAck(0, "start_child_workflow: not yet implemented", 501)
+			}
+			return wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
+				return nil, 501, "start_child_workflow: not yet implemented"
+			})(ctx, from, msg)
+		},
 
-		// 0x00C4 — worker → server query response.
-		OpcodeRespondQuery: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			token := strOr(req, "token", "")
-			if token == "" {
-				return nil, 400, "token required"
+		// 0x00C4 — worker → server query response (native binary ZAP + v1 JSON fallback).
+		OpcodeRespondQuery: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if client.IsNativeBinary(msg) {
+				req, err := client.DecodeRespondQueryRequest(msg)
+				if err != nil {
+					return objectAck(0, err.Error(), 400)
+				}
+				en, st, em := scopeToken(req.AuthToken)
+				if em != "" {
+					return objectAck(0, em, st)
+				}
+				if req.Token == "" {
+					return objectAck(0, "token required", 400)
+				}
+				if !en.disp.CompleteQuery(req.Token, req.Result, req.Error) {
+					return objectAck(0, "query token not found", 404)
+				}
+				return objectAck(0, "", 200)
 			}
-			result, _ := decodeBytesField(req, "result")
-			errMsg := strOr(req, "error", "")
-			if !en.disp.CompleteQuery(token, result, errMsg) {
-				return nil, 404, "query token not found"
-			}
-			return map[string]bool{"ok": true}, 200, ""
-		}),
+			return wrap(func(en *engine, req map[string]any) (any, uint32, string) {
+				token := strOr(req, "token", "")
+				if token == "" {
+					return nil, 400, "token required"
+				}
+				result, _ := decodeBytesField(req, "result")
+				errMsg := strOr(req, "error", "")
+				if !en.disp.CompleteQuery(token, result, errMsg) {
+					return nil, 404, "query token not found"
+				}
+				return map[string]bool{"ok": true}, 200, ""
+			})(ctx, from, msg)
+		},
 	}
 }
 
@@ -2631,29 +2785,55 @@ func respondWorkflowHandler(en *engine) zap.Handler {
 		// store partition rootEn cannot see. The root principal (unscoped /
 		// loopback) makes As a no-op, so the in-process path is unchanged.
 		oe := en.As(t.principal)
-		// Apply the decider's command batch. kind=2 (scheduleActivity)
-		// carries the deterministic seq + activity spec — this is where a
-		// workflow-driven activity enters the durable, event-sourced path.
-		var env struct {
-			Version  int8 `json:"v"`
-			Commands []struct {
-				Kind            int8                    `json:"kind"`
-				Result          []byte                  `json:"result,omitempty"`
-				Failure         []byte                  `json:"failure,omitempty"`
-				Seq             int                     `json:"seq,omitempty"`
-				ActivityType    string                  `json:"activityType,omitempty"`
-				WorkflowType    string                  `json:"workflowType,omitempty"`
-				ChildWorkflowId string                  `json:"childWorkflowId,omitempty"`
-				Input           []byte                  `json:"input,omitempty"`
-				TaskQueue       string                  `json:"taskQueue,omitempty"`
-				SearchAttrs     map[string]any          `json:"searchAttrs,omitempty"`
-				StartToCloseMs  int64                   `json:"startToCloseMs,omitempty"`
-				HeartbeatMs     int64                   `json:"heartbeatMs,omitempty"`
-				RetryPolicy     *client.RetryPolicyJSON `json:"retryPolicy,omitempty"`
-			} `json:"cmds"`
-		}
+		// Apply the decider's command batch. Native binary ZAP (version 2)
+		// is preferred (zero JSON, zero base64); v1 JSON envelope stays
+		// decoded for rolling-upgrade / TypeScript SDK workers.
+		var cmds []client.WorkflowCommand
 		if len(commands) > 0 {
-			_ = json.Unmarshal(commands, &env)
+			if client.IsFramedZAP(commands) {
+				if decoded, err := client.DecodeCommandsBinary(commands); err == nil {
+					cmds = decoded
+				}
+			} else {
+				var env struct {
+					Version  int8 `json:"v"`
+					Commands []struct {
+						Kind            int8                    `json:"kind"`
+						Result          []byte                  `json:"result,omitempty"`
+						Failure         []byte                  `json:"failure,omitempty"`
+						Seq             int                     `json:"seq,omitempty"`
+						ActivityType    string                  `json:"activityType,omitempty"`
+						WorkflowType    string                  `json:"workflowType,omitempty"`
+						ChildWorkflowId string                  `json:"childWorkflowId,omitempty"`
+						Input           []byte                  `json:"input,omitempty"`
+						TaskQueue       string                  `json:"taskQueue,omitempty"`
+						SearchAttrs     map[string]any          `json:"searchAttrs,omitempty"`
+						StartToCloseMs  int64                   `json:"startToCloseMs,omitempty"`
+						HeartbeatMs     int64                   `json:"heartbeatMs,omitempty"`
+						RetryPolicy     *client.RetryPolicyJSON `json:"retryPolicy,omitempty"`
+					} `json:"cmds"`
+				}
+				if json.Unmarshal(commands, &env) == nil {
+					cmds = make([]client.WorkflowCommand, len(env.Commands))
+					for i, c := range env.Commands {
+						cmds[i] = client.WorkflowCommand{
+							Kind:            c.Kind,
+							Result:          c.Result,
+							Failure:         c.Failure,
+							Seq:             c.Seq,
+							ActivityType:    c.ActivityType,
+							WorkflowType:    c.WorkflowType,
+							ChildWorkflowID: c.ChildWorkflowId,
+							Input:           c.Input,
+							TaskQueue:       c.TaskQueue,
+							SearchAttrs:     c.SearchAttrs,
+							StartToCloseMs:  c.StartToCloseMs,
+							HeartbeatMs:     c.HeartbeatMs,
+							RetryPolicy:     c.RetryPolicy,
+						}
+					}
+				}
+			}
 		}
 		unlock := oe.lockRun(t.ns, t.workflowID, t.runID)
 		defer unlock()
@@ -2664,7 +2844,7 @@ func respondWorkflowHandler(en *engine) zap.Handler {
 		if oe.superseded(t.ns, t.workflowID, t.runID, t.epoch) {
 			return objectAck(0, "", 200)
 		}
-		for _, c := range env.Commands {
+		for _, c := range cmds {
 			switch c.Kind {
 			case 0: // complete
 				_, _ = oe.terminalTransition(t.ns, t.workflowID, t.runID, "WORKFLOW_EXECUTION_STATUS_COMPLETED", "workflow.completed", "WORKFLOW_EXECUTION_COMPLETED", map[string]any{"result": string(c.Result)})
@@ -2677,7 +2857,7 @@ func respondWorkflowHandler(en *engine) zap.Handler {
 			case 4: // continueAsNew — close this run, start a successor
 				_ = oe.applyContinueAsNew(t.ns, t.workflowID, t.runID, c.Input, c.WorkflowType, c.TaskQueue)
 			case 5: // startChildWorkflow — detached (ABANDON), idempotent per (run, seq)
-				_ = oe.applyStartChild(t.ns, t.workflowID, t.runID, c.Seq, c.ChildWorkflowId, c.WorkflowType, c.TaskQueue, c.Input, c.SearchAttrs)
+				_ = oe.applyStartChild(t.ns, t.workflowID, t.runID, c.Seq, c.ChildWorkflowID, c.WorkflowType, c.TaskQueue, c.Input, c.SearchAttrs)
 			}
 		}
 		// Applied: nothing is owed unless something asked for a newer decision while
@@ -2815,10 +2995,10 @@ func int64Field(req map[string]any, key string) int64 {
 // ── envelope (ZAP single-field JSON shape) ─────────────────────────
 
 const (
-	envelopeBody       = 0
-	envelopeStatus     = 8
-	envelopeError      = 12
-	envelopeObjectSize = 24
+	envelopeBody       = client.EnvelopeBody
+	envelopeStatus     = client.EnvelopeStatus
+	envelopeError      = client.EnvelopeError
+	envelopeObjectSize = client.EnvelopeObjectSize
 )
 
 func envelope(body []byte, status uint32, errMsg string) (*zap.Message, error) {

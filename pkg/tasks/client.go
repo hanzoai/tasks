@@ -23,6 +23,7 @@ package tasks
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"hanzo.ai/tasks/pkg/sdk/client"
 	"lux.network/zap"
 )
 
@@ -40,16 +42,31 @@ type Handler func(taskType string, payload map[string]any)
 
 // Client manages both one-shot tasks and recurring schedules.
 type Client struct {
-	zapAddr   string
-	handler   Handler
-	logger    *slog.Logger
-	mu        sync.RWMutex
-	schedules map[string]context.CancelFunc // local schedule cancellers
+	zapAddr       string
+	tlsCfg        *tls.Config
+	requirePurePQ bool
+	handler       Handler
+	logger        *slog.Logger
+	mu            sync.RWMutex
+	schedules     map[string]context.CancelFunc // local schedule cancellers
 
 	zapOnce sync.Once
 	zapNode *zap.Node
 	zapPeer string
 	zapErr  error
+}
+
+// WithTLS configures explicit Pure-PQ mTLS 1.3 credentials for this Client's
+// TCP ZAP dialer (enforced fail-closed via zap-proto.io/go/transport).
+func (c *Client) WithTLS(cfg *tls.Config) *Client {
+	c.tlsCfg = cfg
+	return c
+}
+
+// WithRequirePurePQ enforces Pure-PQ mTLS 1.3 fail-closed on TCP dials.
+func (c *Client) WithRequirePurePQ(require bool) *Client {
+	c.requirePurePQ = require
+	return c
 }
 
 // New creates a Client. If zapAddr is empty, everything runs locally.
@@ -197,23 +214,34 @@ func (c *Client) Stop() {
 // answered on the connection it went out on.
 func (c *Client) connectZAP() error {
 	c.zapOnce.Do(func() {
+		dialAddr, mustPQ, err := client.ParseZAPAddress(c.zapAddr, c.requirePurePQ)
+		if err != nil {
+			c.zapErr = fmt.Errorf("taskqueue: zap address %s: %w", c.zapAddr, err)
+			return
+		}
+		tlsCfg, err := client.ResolveClientPQTLS(c.tlsCfg, dialAddr, mustPQ)
+		if err != nil {
+			c.zapErr = fmt.Errorf("taskqueue: zap tls %s: %w", c.zapAddr, err)
+			return
+		}
 		c.zapNode = zap.NewNode(zap.NodeConfig{
 			NodeID:      "tasks-sdk",
 			ServiceType: "_tasks._tcp",
 			Logger:      c.logger,
 			NoDiscovery: true,
+			TLS:         tlsCfg,
 		})
-		if err := c.zapNode.ConnectDirect(c.zapAddr); err != nil {
-			c.zapErr = fmt.Errorf("taskqueue: zap connect %s: %w", c.zapAddr, err)
+		if err := c.zapNode.ConnectDirect(dialAddr); err != nil {
+			c.zapErr = fmt.Errorf("taskqueue: zap connect %s: %w", dialAddr, err)
 			return
 		}
 		peers := c.zapNode.Peers()
 		if len(peers) > 0 {
 			c.zapPeer = peers[0]
 		} else {
-			c.zapPeer = c.zapAddr
+			c.zapPeer = dialAddr
 		}
-		c.logger.Info("taskqueue: ZAP connected", "addr", c.zapAddr, "peer", c.zapPeer)
+		c.logger.Info("taskqueue: ZAP connected", "addr", dialAddr, "peer", c.zapPeer, "pq_tls", tlsCfg != nil)
 	})
 	return c.zapErr
 }

@@ -3,10 +3,11 @@
 package tasks
 
 import (
-	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
+
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // captureSend records every (peerID, opcode, body) the dispatcher pushes.
@@ -79,9 +80,9 @@ func TestDispatcher_WorkflowAndActivityRoundTrip(t *testing.T) {
 			calls[0].opcode, OpcodeDeliverWorkflowTask)
 	}
 
-	// Decode the delivery JSON, extract the task token.
-	var wfDelivery workflowTaskDeliveryJSON
-	if err := json.Unmarshal(calls[0].body, &wfDelivery); err != nil {
+	// Decode the native binary ZAP delivery frame, extract the task token.
+	wfDelivery, err := client.DecodeWorkflowTaskDelivery(calls[0].body)
+	if err != nil {
 		t.Fatalf("decode workflow delivery: %v", err)
 	}
 	if wfDelivery.WorkflowID != workflowID || wfDelivery.RunID != runID {
@@ -90,7 +91,7 @@ func TestDispatcher_WorkflowAndActivityRoundTrip(t *testing.T) {
 	if wfDelivery.WorkflowTypeName != wfType {
 		t.Fatalf("delivery type = %q, want %q", wfDelivery.WorkflowTypeName, wfType)
 	}
-	if wfDelivery.TaskToken == "" {
+	if len(wfDelivery.TaskToken) == 0 {
 		t.Fatalf("delivery task_token is empty")
 	}
 
@@ -116,8 +117,8 @@ func TestDispatcher_WorkflowAndActivityRoundTrip(t *testing.T) {
 		t.Fatalf("opcode = 0x%04x, want OpcodeDeliverActivityTask (0x%04x)",
 			calls[1].opcode, OpcodeDeliverActivityTask)
 	}
-	var actDelivery activityTaskDeliveryJSON
-	if err := json.Unmarshal(calls[1].body, &actDelivery); err != nil {
+	actDelivery, err := client.DecodeActivityTaskDelivery(calls[1].body)
+	if err != nil {
 		t.Fatalf("decode activity delivery: %v", err)
 	}
 	if actDelivery.ActivityID != actID {
@@ -147,10 +148,10 @@ func TestDispatcher_WorkflowAndActivityRoundTrip(t *testing.T) {
 	}
 
 	// Workflow task completion drops the inflight record.
-	if _, ok := d.CompleteWorkflowTask([]byte(wfDelivery.TaskToken)); !ok {
+	if _, ok := d.CompleteWorkflowTask(wfDelivery.TaskToken); !ok {
 		t.Fatalf("CompleteWorkflowTask: token not found")
 	}
-	if _, ok := d.CompleteWorkflowTask([]byte(wfDelivery.TaskToken)); ok {
+	if _, ok := d.CompleteWorkflowTask(wfDelivery.TaskToken); ok {
 		t.Fatalf("CompleteWorkflowTask should be single-use")
 	}
 }

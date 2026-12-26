@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // TestCancelHandshake_NoSubscribers asserts that cancelling with no
@@ -58,8 +60,8 @@ func TestCancelHandshake_WithWorker(t *testing.T) {
 	for _, c := range calls {
 		if c.opcode == OpcodeDeliverCancelRequest {
 			sawCancel = true
-			var body cancelRequestDeliveryJSON
-			if err := json.Unmarshal(c.body, &body); err != nil {
+			body, err := client.DecodeCancelRequestDelivery(c.body)
+			if err != nil {
 				t.Fatalf("decode cancel request: %v", err)
 			}
 			if body.WorkflowID != wf.Execution.WorkflowId || body.Reason != "user requested" {
@@ -154,8 +156,8 @@ func TestQueryPush_WorkerResponds(t *testing.T) {
 		if opcode != OpcodeDeliverQuery {
 			return nil
 		}
-		var q queryDeliveryJSON
-		if err := json.Unmarshal(body, &q); err != nil {
+		q, err := client.DecodeQueryDelivery(body)
+		if err != nil {
 			return err
 		}
 		mu.Lock()

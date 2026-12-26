@@ -54,7 +54,7 @@ func (w *workerImpl) dispatchWorkflowTask(ctx context.Context, task *client.Work
 		_ = w.transport.RespondWorkflowTaskCompleted(ctx,
 			client.RespondWorkflowTaskCompletedRequest{
 				TaskToken: task.TaskToken,
-				Commands:  emptyCommandsJSON,
+				Commands:  emptyCommandsBinary,
 			})
 		return
 	}
@@ -115,10 +115,25 @@ func (w *workerImpl) respondWorkflow(ctx context.Context, token []byte, commands
 	}
 }
 
-// marshalCommands wraps a command batch in the v1 CommandsEnvelope.
+// marshalCommands encodes a command batch into a native binary ZAP
+// CommandsEnvelope frame (zero JSON, zero base64 for Result/Failure/Input).
 func marshalCommands(cmds []rawCommand) []byte {
-	out, _ := json.Marshal(commandsEnvelope{Version: 1, Commands: cmds})
-	return out
+	wire := make([]client.WorkflowCommand, len(cmds))
+	for i, c := range cmds {
+		wire[i] = client.WorkflowCommand{
+			Kind:           c.Kind,
+			Result:         c.Result,
+			Failure:        c.Failure,
+			Seq:            c.Seq,
+			ActivityType:   c.ActivityType,
+			Input:          c.Input,
+			TaskQueue:      c.TaskQueue,
+			StartToCloseMs: c.StartToCloseMs,
+			HeartbeatMs:    c.HeartbeatMs,
+			RetryPolicy:    c.RetryPolicy,
+		}
+	}
+	return client.EncodeCommandsBinary(wire)
 }
 
 // failCommand encodes a FailWorkflow command (kind=1) carrying err.
@@ -355,17 +370,9 @@ const (
 	commandKindScheduleActivity int8 = 2
 )
 
-// emptyCommandsJSON is the pre-serialised empty commands response
-// used in the "no workflow registered" / decode-failure paths.
-var emptyCommandsJSON = mustMarshal(commandsEnvelope{Version: 1, Commands: nil})
-
-func mustMarshal(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(fmt.Sprintf("hanzo/tasks/worker: marshal: %v", err))
-	}
-	return b
-}
+// emptyCommandsBinary is the pre-serialised empty native binary ZAP commands
+// response used in the "no workflow registered" path.
+var emptyCommandsBinary = client.EncodeCommandsBinary(nil)
 
 // encodeFailure runs the temporal failure serialiser. Returns a
 // DecodeError-encoded envelope on marshal failure so the server

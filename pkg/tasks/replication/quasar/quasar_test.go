@@ -129,3 +129,38 @@ func TestQuasar_CloseIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQuasar_BinaryZAPWireFrame(t *testing.T) {
+	hub := quasar.NewMemoryHub()
+	t1 := hub.Connect("node-1")
+	t2 := hub.Connect("node-2")
+
+	var sawRaw []byte
+	t2.OnReceive("tasks.frame", func(payload []byte) error {
+		sawRaw = append([]byte(nil), payload...)
+		return nil
+	})
+
+	r, err := quasar.NewQuasar(context.Background(), quasar.QuasarConfig{
+		NodeID: "node-1", Validators: []string{"node-1"}, Transport: t1, ProposeWait: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	rawVal := []byte{0x00, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF}
+	dec, err := r.Propose(context.Background(), replication.Frame{
+		Principal: "acme",
+		Namespace: "default",
+		Op:        "put",
+		Key:       "wf/default/id/run",
+		Value:     rawVal,
+	})
+	if err != nil || dec != replication.DecisionAccept {
+		t.Fatalf("Propose: dec=%v err=%v", dec, err)
+	}
+	if len(sawRaw) < 4 || string(sawRaw[:4]) != "ZAP\x00" {
+		t.Fatalf("expected native binary ZAP frame on quasar wire, got %q", sawRaw)
+	}
+}

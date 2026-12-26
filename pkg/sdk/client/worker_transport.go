@@ -53,88 +53,48 @@ func (w *workerTransport) Close() error {
 
 // ── subscriptions ──────────────────────────────────────────────────────
 
-// SubscribeWorkflowTasks registers this worker for workflow-task pushes.
+// SubscribeWorkflowTasks registers this worker for workflow-task pushes
+// using a native binary ZAP frame (zero JSON).
 // The server returns a sub-id used to Unsubscribe on Stop.
 func (w *workerTransport) SubscribeWorkflowTasks(ctx context.Context, req PollWorkflowTaskRequest) (string, error) {
-	body, err := json.Marshal(struct {
-		Namespace     string `json:"namespace"`
-		TaskQueue     string `json:"task_queue"`
-		TaskQueueKind int8   `json:"task_queue_kind,omitempty"`
-		Identity      string `json:"identity,omitempty"`
-		WorkerBuildID string `json:"worker_build_id,omitempty"`
-	}{
+	body := EncodeSubscribeTasksRequest(OpcodeSubscribeWorkflowTasks, SubscribeTasksWire{
 		Namespace:     req.Namespace,
 		TaskQueue:     req.TaskQueueName,
 		TaskQueueKind: req.TaskQueueKind,
 		Identity:      req.Identity,
 		WorkerBuildID: req.WorkerBuildID,
 	})
-	if err != nil {
-		return "", fmt.Errorf("subscribe workflow tasks: marshal: %w", err)
-	}
 	respFrame, err := w.t.Call(ctx, OpcodeSubscribeWorkflowTasks, body)
 	if err != nil {
 		return "", fmt.Errorf("subscribe workflow tasks: %w", err)
 	}
-	return decodeSubscribeResp(respFrame)
+	return DecodeSubscribeTasksResponse(respFrame)
 }
 
-// SubscribeActivityTasks registers this worker for activity-task pushes.
+// SubscribeActivityTasks registers this worker for activity-task pushes
+// using a native binary ZAP frame (zero JSON).
 func (w *workerTransport) SubscribeActivityTasks(ctx context.Context, req PollActivityTaskRequest) (string, error) {
-	body, err := json.Marshal(struct {
-		Namespace     string `json:"namespace"`
-		TaskQueue     string `json:"task_queue"`
-		TaskQueueKind int8   `json:"task_queue_kind,omitempty"`
-		Identity      string `json:"identity,omitempty"`
-	}{
+	body := EncodeSubscribeTasksRequest(OpcodeSubscribeActivityTasks, SubscribeTasksWire{
 		Namespace:     req.Namespace,
 		TaskQueue:     req.TaskQueueName,
 		TaskQueueKind: req.TaskQueueKind,
 		Identity:      req.Identity,
 	})
-	if err != nil {
-		return "", fmt.Errorf("subscribe activity tasks: marshal: %w", err)
-	}
 	respFrame, err := w.t.Call(ctx, OpcodeSubscribeActivityTasks, body)
 	if err != nil {
 		return "", fmt.Errorf("subscribe activity tasks: %w", err)
 	}
-	return decodeSubscribeResp(respFrame)
+	return DecodeSubscribeTasksResponse(respFrame)
 }
 
-// Unsubscribe tears down a subscription. Idempotent on the server side —
-// an unknown sub-id is treated as already gone.
+// Unsubscribe tears down a subscription using a native binary ZAP frame.
+// Idempotent on the server side — an unknown sub-id is treated as already gone.
 func (w *workerTransport) Unsubscribe(ctx context.Context, subID string) error {
-	body, err := json.Marshal(struct {
-		SubID string `json:"subscription_id"`
-	}{SubID: subID})
-	if err != nil {
-		return fmt.Errorf("unsubscribe: marshal: %w", err)
-	}
+	body := EncodeUnsubscribeTasksRequest(subID, "")
 	if _, err := w.t.Call(ctx, OpcodeUnsubscribeTasks, body); err != nil {
 		return fmt.Errorf("unsubscribe: %w", err)
 	}
 	return nil
-}
-
-// decodeSubscribeResp pulls the sub-id out of the standard envelope.
-func decodeSubscribeResp(frame []byte) (string, error) {
-	status, detail, payload, err := parseEnvelope(frame)
-	if err != nil {
-		return "", fmt.Errorf("subscribe decode: %w", err)
-	}
-	if status != 0 && status != 200 {
-		return "", fmt.Errorf("subscribe: status %d: %s", status, detail)
-	}
-	var resp struct {
-		SubID string `json:"subscription_id"`
-	}
-	if len(payload) > 0 {
-		if err := json.Unmarshal(payload, &resp); err != nil {
-			return "", fmt.Errorf("subscribe body: %w", err)
-		}
-	}
-	return resp.SubID, nil
 }
 
 // ── server-pushed delivery handlers ────────────────────────────────────
@@ -194,11 +154,16 @@ func (w *workerTransport) OnActivityTask(fn func(*ActivityTask)) {
 	})
 }
 
-// decodeWorkflowDelivery parses the JSON shape from
-// pkg/tasks/dispatch.go workflowTaskDeliveryJSON. task_token and history
-// arrive as plain strings on the wire (no base64); we cast to []byte. The
-// history is the run's full event-sourced log the worker replays.
+// decodeWorkflowDelivery decodes a native binary ZAP WorkflowTask delivery
+// (preferred, zero JSON) or falls back to legacy v1 JSON delivery bytes.
 func decodeWorkflowDelivery(body []byte) *WorkflowTask {
+	if isFramedZAP(body) {
+		task, err := DecodeWorkflowTaskDelivery(body)
+		if err != nil {
+			return nil
+		}
+		return task
+	}
 	var msg struct {
 		TaskToken        string `json:"task_token"`
 		WorkflowID       string `json:"workflow_id"`
@@ -218,9 +183,16 @@ func decodeWorkflowDelivery(body []byte) *WorkflowTask {
 	}
 }
 
-// decodeActivityDelivery parses the JSON shape from
-// pkg/tasks/dispatch.go activityTaskDeliveryJSON.
+// decodeActivityDelivery decodes a native binary ZAP ActivityTask delivery
+// (preferred, zero JSON) or falls back to legacy v1 JSON delivery bytes.
 func decodeActivityDelivery(body []byte) *ActivityTask {
+	if isFramedZAP(body) {
+		task, err := DecodeActivityTaskDelivery(body)
+		if err != nil {
+			return nil
+		}
+		return task
+	}
 	var msg struct {
 		TaskToken             string `json:"task_token"`
 		WorkflowID            string `json:"workflow_id"`
@@ -292,68 +264,17 @@ func (w *workerTransport) RecordActivityTaskHeartbeat(ctx context.Context, req R
 	return decodeHeartbeatResp(respBytes), nil
 }
 
-// StartChildWorkflow issues opcode 0x006D.
+// StartChildWorkflow issues opcode 0x006D as a native binary ZAP frame.
 func (w *workerTransport) StartChildWorkflow(ctx context.Context, req StartChildWorkflowRequest) (*StartChildWorkflowResponse, error) {
-	bodyJSON := struct {
-		Namespace    string           `json:"namespace"`
-		ParentID     string           `json:"parent_id"`
-		ParentRunID  string           `json:"parent_run_id,omitempty"`
-		WorkflowID   string           `json:"workflow_id"`
-		WorkflowType string           `json:"workflow_type"`
-		TaskQueue    string           `json:"task_queue"`
-		Input        []any            `json:"input,omitempty"`
-		RetryPolicy  *RetryPolicyJSON `json:"retry_policy,omitempty"`
-		Timeouts     TimeoutsJSON     `json:"timeouts,omitempty"`
-	}{
-		Namespace:    req.Namespace,
-		ParentID:     req.ParentID,
-		ParentRunID:  req.ParentRunID,
-		WorkflowID:   req.WorkflowID,
-		WorkflowType: req.WorkflowType,
-		TaskQueue:    req.TaskQueue,
-		Input:        req.Input,
-		RetryPolicy:  req.RetryPolicy,
-		Timeouts:     req.TimeoutsMs,
-	}
-	body, err := json.Marshal(bodyJSON)
+	body, err := EncodeStartChildWorkflowRequest(req, "")
 	if err != nil {
-		return nil, fmt.Errorf("start child: marshal: %w", err)
+		return nil, err
 	}
 	respFrame, err := w.t.Call(ctx, OpcodeStartChildWorkflow, body)
 	if err != nil {
 		return nil, fmt.Errorf("start child: %w", err)
 	}
-	status, detail, payload, perr := parseEnvelope(respFrame)
-	if perr != nil {
-		return nil, fmt.Errorf("start child decode: %w", perr)
-	}
-	if status != 0 && status != 200 {
-		return nil, fmt.Errorf("start child: status %d: %s", status, detail)
-	}
-	var resp struct {
-		RunID string `json:"run_id"`
-	}
-	if len(payload) > 0 {
-		if err := json.Unmarshal(payload, &resp); err != nil {
-			return nil, fmt.Errorf("start child body: %w", err)
-		}
-	}
-	return &StartChildWorkflowResponse{RunID: resp.RunID}, nil
-}
-
-// parseEnvelope is worker_transport's copy of the envelope decode
-// used by user-facing RPCs in client.go.
-func parseEnvelope(frame []byte) (uint32, string, []byte, error) {
-	msg, err := zap.Parse(frame)
-	if err != nil {
-		return 0, "", nil, err
-	}
-	root := msg.Root()
-	const envBody, envStatus, envError = 0, 8, 12
-	status := root.Uint32(envStatus)
-	detail := string(root.Bytes(envError))
-	body := root.Bytes(envBody)
-	return status, detail, body, nil
+	return DecodeStartChildWorkflowResponse(respFrame)
 }
 
 // encodeRespondWorkflowCompleted serialises the commands blob.

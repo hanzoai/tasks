@@ -49,8 +49,8 @@ func TestDispatch_WorkflowError_EmitsFailCommand(t *testing.T) {
 	}
 
 	env := decodeCommandsEnvelope(t, ft.lastWorkflowResp.Commands)
-	if env.Version != 1 {
-		t.Errorf("envelope version = %d, want 1", env.Version)
+	if env.Version != client.CommandsVersionBinary {
+		t.Errorf("envelope version = %d, want %d", env.Version, client.CommandsVersionBinary)
 	}
 	if len(env.Commands) != 1 {
 		t.Fatalf("envelope commands = %d, want 1; got %+v",

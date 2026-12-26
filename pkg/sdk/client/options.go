@@ -12,6 +12,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"time"
 
 	"hanzo.ai/tasks/pkg/sdk/temporal"
@@ -50,12 +51,24 @@ type Options struct {
 	// Token supplies the caller's IAM identity to an identity-gated Tasks
 	// frontend (a ServeGated listener running RequireIdentity). It is called
 	// per request so a short-lived client_credentials bearer refreshes
-	// transparently; the returned token rides every JSON-body RPC (client
-	// lifecycle + worker Subscribe) as auth_token, and the frontend scopes the
-	// request to the token owner's org. nil (default) sends no auth_token —
-	// correct for an ungated / loopback frontend. Binary worker respond frames
-	// stay task_token-gated and carry none.
+	// transparently; the returned token rides every RPC in the binary ZAP
+	// auth field, and the frontend scopes the request to the token owner's
+	// org. nil (default) sends no auth_token — correct for an ungated /
+	// loopback frontend. Binary worker respond frames stay task_token-gated
+	// and carry none.
 	Token TokenSource
+
+	// TLS configures Pure-PQ mTLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA-65 via
+	// zap-proto.io/go/transport) for TCP ZAP connections. When nil on TCP,
+	// Dial auto-loads the canonical PQ bundle via
+	// transport.LoadDefaultPQTLSIfPresent() (/etc/hanzo/pq-zap-tls or
+	// HANZO_PQ_TLS_DIR / HANZO_ZAP_TLS_*). Ignored for unix sockets.
+	TLS *tls.Config
+
+	// RequirePurePQ enforces Pure-PQ mTLS 1.3 fail-closed on TCP dials
+	// (equivalent to using a zap+pq:// or zap+purepq:// address scheme or
+	// setting HANZO_ZAP_REQUIRE_PQ=true).
+	RequirePurePQ bool
 }
 
 // TokenSource returns the bearer to present to an identity-gated Tasks frontend.

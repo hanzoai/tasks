@@ -3,9 +3,10 @@
 package tasks
 
 import (
-	"encoding/json"
 	"sync"
 	"testing"
+
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 // White-box tests for the Phase-2a durable activity core: exactly-once
@@ -180,8 +181,8 @@ func TestDurable_Recover_SkipsTerminal_RedispatchesInflight(t *testing.T) {
 	for _, c := range cap.snapshot() {
 		switch c.opcode {
 		case OpcodeDeliverActivityTask:
-			var d activityTaskDeliveryJSON
-			if err := json.Unmarshal(c.body, &d); err != nil {
+			d, err := client.DecodeActivityTaskDelivery(c.body)
+			if err != nil {
 				t.Fatalf("decode activity delivery: %v", err)
 			}
 			actIDs = append(actIDs, d.ActivityID)

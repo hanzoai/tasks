@@ -13,9 +13,68 @@ import (
 	"time"
 
 	"lux.network/consensus"
+	"lux.network/zap"
 
 	"hanzo.ai/tasks/pkg/tasks/replication"
 )
+
+// Native binary ZAP field offsets for replication.Frame (zero JSON, zero base64).
+const (
+	replFieldSeq       = 0  // Uint64 [0..7]
+	replFieldOp        = 8  // Bytes  [8..15]
+	replFieldPrincipal = 16 // Bytes  [16..23]
+	replFieldNamespace = 24 // Bytes  [24..31]
+	replFieldKey       = 32 // Bytes  [32..39]
+	replFieldValue     = 40 // Bytes  [40..47]
+	replObjectSize     = 48
+	replFrameFlagBin   = 0x0001
+)
+
+func encodeReplicationFrame(f replication.Frame) []byte {
+	sz := replObjectSize + len(f.Op) + len(f.Principal) + len(f.Namespace) + len(f.Key) + len(f.Value) + 64
+	b := zap.NewBuilder(sz)
+	obj := b.StartObject(replObjectSize)
+	obj.SetUint64(replFieldSeq, f.Seq)
+	obj.SetBytes(replFieldOp, []byte(f.Op))
+	obj.SetBytes(replFieldPrincipal, []byte(f.Principal))
+	obj.SetBytes(replFieldNamespace, []byte(f.Namespace))
+	obj.SetBytes(replFieldKey, []byte(f.Key))
+	obj.SetBytes(replFieldValue, f.Value)
+	obj.FinishAsRoot()
+	return b.FinishWithFlags(replFrameFlagBin)
+}
+
+func decodeReplicationFrame(payload []byte) (replication.Frame, error) {
+	if len(payload) >= 4 && payload[0] == 'Z' && payload[1] == 'A' && payload[2] == 'P' && payload[3] == 0 {
+		msg, err := zap.Parse(payload)
+		if err != nil {
+			return replication.Frame{}, fmt.Errorf("quasar: parse zap frame: %w", err)
+		}
+		root := msg.Root()
+		if root.IsNull() {
+			return replication.Frame{}, fmt.Errorf("quasar: null zap frame")
+		}
+		val := root.Bytes(replFieldValue)
+		var valCopy []byte
+		if len(val) > 0 {
+			valCopy = make([]byte, len(val))
+			copy(valCopy, val)
+		}
+		return replication.Frame{
+			Seq:       root.Uint64(replFieldSeq),
+			Op:        string(root.Bytes(replFieldOp)),
+			Principal: string(root.Bytes(replFieldPrincipal)),
+			Namespace: string(root.Bytes(replFieldNamespace)),
+			Key:       string(root.Bytes(replFieldKey)),
+			Value:     valCopy,
+		}, nil
+	}
+	var f replication.Frame
+	if err := json.Unmarshal(payload, &f); err != nil {
+		return replication.Frame{}, err
+	}
+	return f, nil
+}
 
 // Transport abstracts the cluster wire so tests can swap a memory bus
 // for ZAP without dragging the network layer into unit tests. The
@@ -103,8 +162,8 @@ func NewQuasar(ctx context.Context, cfg QuasarConfig) (*QuasarReplicator, error)
 	return r, nil
 }
 
-// Propose builds a Block whose payload is the JSON-encoded frame, adds
-// it to the engine, broadcasts it to peers, and waits for the engine to
+// Propose builds a Block whose payload is the native binary ZAP-encoded frame,
+// adds it to the engine, broadcasts it to peers, and waits for the engine to
 // mark it accepted. Self-vote happens immediately so single-node
 // configurations terminate without external traffic.
 func (r *QuasarReplicator) Propose(ctx context.Context, f replication.Frame) (replication.Decision, error) {
@@ -114,10 +173,7 @@ func (r *QuasarReplicator) Propose(ctx context.Context, f replication.Frame) (re
 		f.Seq = r.height
 		r.mu.Unlock()
 	}
-	body, err := json.Marshal(f)
-	if err != nil {
-		return replication.DecisionReject, fmt.Errorf("quasar: marshal frame: %w", err)
-	}
+	body := encodeReplicationFrame(f)
 	id := frameID(f, body)
 	block := consensus.NewBlock(id, r.parent, f.Seq, body)
 	block.Time = time.Now()
@@ -216,8 +272,8 @@ func (r *QuasarReplicator) applyAccepted(ctx context.Context, f replication.Fram
 // handleFrame receives a peer-proposed frame. We add it to our engine
 // and self-vote so quorum forms; once IsAccepted, applyAccepted runs.
 func (r *QuasarReplicator) handleFrame(payload []byte) error {
-	var f replication.Frame
-	if err := json.Unmarshal(payload, &f); err != nil {
+	f, err := decodeReplicationFrame(payload)
+	if err != nil {
 		return fmt.Errorf("quasar.handleFrame: %w", err)
 	}
 	id := frameID(f, payload)

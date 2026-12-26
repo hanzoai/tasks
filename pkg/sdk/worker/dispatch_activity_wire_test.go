@@ -240,13 +240,31 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-// decodeCommandsEnvelope parses the producer-side wire shape for
-// assertion. Shared across the worker dispatch tests.
+// decodeCommandsEnvelope parses the producer-side native binary ZAP
+// CommandsEnvelope wire shape for assertion. Shared across the worker dispatch tests.
 func decodeCommandsEnvelope(t *testing.T, b []byte) commandsEnvelope {
 	t.Helper()
-	var e commandsEnvelope
-	if err := json.Unmarshal(b, &e); err != nil {
-		t.Fatalf("decode envelope: %v (raw=%q)", err, b)
+	if !client.IsFramedZAP(b) {
+		t.Fatalf("expected native binary ZAP CommandsEnvelope frame, got %q", b)
 	}
-	return e
+	cmds, err := client.DecodeCommandsBinary(b)
+	if err != nil {
+		t.Fatalf("decode binary commands envelope: %v", err)
+	}
+	out := make([]rawCommand, len(cmds))
+	for i, c := range cmds {
+		out[i] = rawCommand{
+			Kind:           c.Kind,
+			Result:         c.Result,
+			Failure:        c.Failure,
+			Seq:            c.Seq,
+			ActivityType:   c.ActivityType,
+			Input:          c.Input,
+			TaskQueue:      c.TaskQueue,
+			StartToCloseMs: c.StartToCloseMs,
+			HeartbeatMs:    c.HeartbeatMs,
+			RetryPolicy:    c.RetryPolicy,
+		}
+	}
+	return commandsEnvelope{Version: client.CommandsVersionBinary, Commands: out}
 }

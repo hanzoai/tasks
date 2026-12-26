@@ -20,6 +20,7 @@ require (
 	lux.network/consensus v1.36.100
 	lux.network/log v1.6.5
 	lux.network/zap v1.2.13
+	zap-proto.io/go v1.9.11-0.20261220214028-f0c5011f8086
 	zap-proto.io/zip v1.37.51
 )
 
@@ -97,7 +98,6 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 	modernc.org/sqlite v1.51.0 // indirect
 	zap-proto.io/fiber/v3 v3.4.2 // indirect
-	zap-proto.io/go v1.9.5 // indirect
 	zap-proto.io/http v0.3.13 // indirect
 	zap-proto.io/mcp v1.0.7 // indirect
 )

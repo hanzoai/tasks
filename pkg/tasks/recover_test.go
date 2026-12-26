@@ -4,11 +4,11 @@ package tasks
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
 
+	"hanzo.ai/tasks/pkg/sdk/client"
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
@@ -90,14 +90,14 @@ func delivered(t *testing.T, cap *captureSend) []string {
 	for _, c := range cap.snapshot() {
 		switch c.opcode {
 		case OpcodeDeliverWorkflowTask:
-			var d workflowTaskDeliveryJSON
-			if err := json.Unmarshal(c.body, &d); err != nil {
+			d, err := client.DecodeWorkflowTaskDelivery(c.body)
+			if err != nil {
 				t.Fatalf("decode workflow task: %v", err)
 			}
 			out = append(out, "wf:"+d.WorkflowID+"/"+d.RunID)
 		case OpcodeDeliverActivityTask:
-			var d activityTaskDeliveryJSON
-			if err := json.Unmarshal(c.body, &d); err != nil {
+			d, err := client.DecodeActivityTaskDelivery(c.body)
+			if err != nil {
 				t.Fatalf("decode activity task: %v", err)
 			}
 			out = append(out, "act:"+d.ActivityID)
