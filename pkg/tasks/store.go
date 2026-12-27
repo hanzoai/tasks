@@ -42,6 +42,8 @@ type backend interface {
 	reclaim(ctx context.Context, p Principal, ns string, rebuild bool) error
 	enqueueActivity(ctx context.Context, p Principal, ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error)
 	claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error)
+	claimActivityRef(ctx context.Context, p Principal, ns, taskQueue, identity string, only storepkg.ActivityRef, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error)
+	readyActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int) (ready []storepkg.ReadyActivity, nextDueNs, nowNs int64, err error)
 	mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error)
 	reapExpiredActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
 	reapExpiredActivitiesGlobal(ctx context.Context, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
@@ -299,6 +301,22 @@ func (f files) claimActivity(ctx context.Context, p Principal, ns, taskQueue, id
 	return sh.ClaimActivity(ctx, ns, taskQueue, identity, maxReap, reapFn, claimFn)
 }
 
+func (f files) claimActivityRef(ctx context.Context, p Principal, ns, taskQueue, identity string, only storepkg.ActivityRef, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return storepkg.ActivityClaimResult{}, err
+	}
+	return sh.ClaimActivityRef(ctx, ns, taskQueue, identity, only, maxReap, reapFn, claimFn)
+}
+
+func (f files) readyActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int) ([]storepkg.ReadyActivity, int64, int64, error) {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return sh.ReadyActivities(ctx, ns, taskQueue, limit)
+}
+
 func (f files) mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error) {
 	sh, err := f.mgr.Get(ctx, p, ns)
 	if err != nil {
@@ -421,6 +439,14 @@ func (d shared) enqueueActivity(ctx context.Context, p Principal, ns, idemKey st
 
 func (d shared) claimActivity(ctx context.Context, p Principal, ns, taskQueue, identity string, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error) {
 	return d.sh.ClaimActivity(ctx, p, ns, taskQueue, identity, maxReap, reapFn, claimFn)
+}
+
+func (d shared) claimActivityRef(ctx context.Context, p Principal, ns, taskQueue, identity string, only storepkg.ActivityRef, maxReap int, reapFn storepkg.ActivityReapMutator, claimFn storepkg.ActivityClaimMutator) (storepkg.ActivityClaimResult, error) {
+	return d.sh.ClaimActivityRef(ctx, p, ns, taskQueue, identity, only, maxReap, reapFn, claimFn)
+}
+
+func (d shared) readyActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int) ([]storepkg.ReadyActivity, int64, int64, error) {
+	return d.sh.ReadyActivities(ctx, p, ns, taskQueue, limit)
 }
 
 func (d shared) mutateActivity(ctx context.Context, p Principal, ns, activityID, runID string, mutateFn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error) {

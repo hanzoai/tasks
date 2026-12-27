@@ -32,10 +32,15 @@ type activityWaitKey struct {
 type activityWaiter struct {
 	key activityWaitKey
 	ch  chan struct{}
+	// round is the bucket's round this waiter was last woken in, or registered in: it
+	// has looked, or is about to look, at what that round is about.
+	round uint64
 }
 
 type activityWaitBucket struct {
-	waiters  []*activityWaiter
+	waiters []*activityWaiter
+	// round counts the wakeups that came from outside: work that appeared or fell due.
+	round    uint64
 	dueAt    time.Time
 	dueTimer *time.Timer
 	dueGen   uint64
@@ -94,8 +99,9 @@ func (n *activityNotifier) Register(principal, ns, taskQueue string) (*activityW
 		n.buckets[key] = b
 	}
 	w := &activityWaiter{
-		key: key,
-		ch:  make(chan struct{}, 1),
+		key:   key,
+		ch:    make(chan struct{}, 1),
+		round: b.round,
 	}
 	b.waiters = append(b.waiters, w)
 	n.total++
@@ -235,6 +241,32 @@ func (n *activityNotifier) CascadeWake(principal, ns, taskQueue string) {
 	}
 }
 
+// PassWake hands w's wakeup on when what woke it was nothing w could take: the next
+// waiter of the bucket that has not been woken for this round looks instead. Each
+// waiter is asked once a round, so waiters that can take nothing never wake each
+// other in circles.
+func (n *activityNotifier) PassWake(w *activityWaiter) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	b := n.buckets[w.key]
+	if n.closed || b == nil {
+		return
+	}
+	for _, next := range b.waiters {
+		if next == w || next.round == b.round {
+			continue
+		}
+		next.round = b.round
+		select {
+		case next.ch <- struct{}{}:
+			return
+		default:
+			// It has a wakeup it has not looked at yet, which covers this one.
+			return
+		}
+	}
+}
+
 func (n *activityNotifier) armDueForTargetsLocked(principal, ns, taskQueue string, due time.Time, d time.Duration) {
 	keys := []activityWaitKey{
 		{principal: principal, ns: ns, taskQueue: ""},
@@ -292,6 +324,7 @@ func (n *activityNotifier) wakeBucketLocked(b *activityWaitBucket, count int) in
 	if count <= 0 || len(b.waiters) == 0 {
 		return 0
 	}
+	b.round++
 	woken := 0
 	limit := len(b.waiters)
 	// Scan at most len(waiters) entries so we never spin if all are already signaled.
@@ -304,6 +337,7 @@ func (n *activityNotifier) wakeBucketLocked(b *activityWaitBucket, count int) in
 		checked++
 		select {
 		case w.ch <- struct{}{}:
+			w.round = b.round
 			woken++
 		default:
 			// Already has a pending wakeup signal.

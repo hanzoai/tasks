@@ -514,6 +514,12 @@ func (e *engine) claimNextActivityOnce(ctx context.Context, ns, taskQueue, ident
 	if err != nil {
 		return nil, false, 0, err
 	}
+	return e.claimed(ns, lease, res)
+}
+
+// claimed tells the events and the waiters what a claim of the store did, and answers
+// the activity it took, or when to look again.
+func (e *engine) claimed(ns string, lease time.Duration, res storepkg.ActivityClaimResult) (*StandaloneActivity, bool, time.Duration, error) {
 	if len(res.Reaped) > 0 {
 		// Reaped rows other than the one we claimed (if any) notify peer waiters.
 		var others []storepkg.ActivityReapedEvent
@@ -573,22 +579,80 @@ func (e *engine) isSharedWithoutHealthyListen() bool {
 	return true
 }
 
+// readyWindow is how many ready activities one claim looks at for one that fits.
+const readyWindow = 256
+
+// claimFittingActivityOnce claims the first ready activity fits says yes to. Expired
+// leases are reaped first, as every claim does, so an abandoned activity is among the
+// ready ones.
+func (e *engine) claimFittingActivityOnce(ctx context.Context, ns, taskQueue, identity string, lease time.Duration, fits func(*StandaloneActivity) bool) (*StandaloneActivity, bool, time.Duration, error) {
+	reaped, err := e.store.be.reapExpiredActivities(ctx, e.principal, ns, taskQueue, 16, reapActivityMutator)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	e.emitReapedEvents(reaped, true)
+	ready, nextDueNs, nowNs, err := e.store.be.readyActivities(ctx, e.principal, ns, taskQueue, readyWindow)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	for _, r := range ready {
+		var a StandaloneActivity
+		if err := json.Unmarshal(r.Value, &a); err != nil {
+			return nil, false, 0, err
+		}
+		if !fits(&a) {
+			continue
+		}
+		res, err := e.store.be.claimActivityRef(ctx, e.principal, ns, taskQueue, identity, r.ActivityRef, 1, reapActivityMutator, buildClaimMutator(ns, identity, lease))
+		if err != nil {
+			return nil, false, 0, err
+		}
+		got, ok, _, err := e.claimed(ns, lease, res)
+		if err != nil || ok {
+			return got, ok, 0, err
+		}
+		// Another worker was faster. The next one may still be there.
+	}
+	var nextDue time.Duration
+	if nextDueNs > 0 {
+		nextDue = max(time.Duration(nextDueNs-nowNs), time.Millisecond)
+	}
+	return nil, false, nextDue, nil
+}
+
 // ClaimNextActivityWait claims immediately when work is ready; otherwise, when
 // wait > 0 (clamped to 60s), registers a targeted waiter ahead of the indexed
 // DB probe and sleeps until an event-driven wakeup (in-process notifier or
 // PostgreSQL LISTEN/NOTIFY) or the exact next-due timestamp (deferred NotBefore
 // or active lease expiry). Idle workers issue ZERO continuous DB queries.
 func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration) (*StandaloneActivity, bool, error) {
-	ns = normalizeNamespace(ns)
 	if wait <= 0 {
-		return e.ClaimNextActivity(ns, taskQueue, identity, lease)
+		return e.ClaimNextActivity(normalizeNamespace(ns), taskQueue, identity, lease)
+	}
+	return e.ClaimFittingActivityWait(ctx, ns, taskQueue, identity, lease, wait, nil)
+}
+
+// ClaimFittingActivityWait is ClaimNextActivityWait for a worker that may not take
+// every activity of the queue. fits is asked before an activity is claimed, in claim
+// order, outside any transaction: one it says no to is passed over and stays exactly
+// as it was, ready for a worker that can take it. A nil fits takes the first.
+func (e *engine) ClaimFittingActivityWait(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration, fits func(*StandaloneActivity) bool) (*StandaloneActivity, bool, error) {
+	ns, err := e.requireActivityNamespace(normalizeNamespace(ns))
+	if err != nil {
+		return nil, false, err
+	}
+	claim := func() (*StandaloneActivity, bool, time.Duration, error) {
+		if fits == nil {
+			return e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
+		}
+		return e.claimFittingActivityOnce(ctx, ns, taskQueue, identity, lease, fits)
+	}
+	if wait <= 0 {
+		a, ok, _, err := claim()
+		return a, ok, err
 	}
 	if wait > 60*time.Second {
 		wait = 60 * time.Second
-	}
-	ns, err := e.requireActivityNamespace(ns)
-	if err != nil {
-		return nil, false, err
 	}
 
 	e.ensureActivityListener()
@@ -599,7 +663,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 	}
 	defer e.actNotify.Unregister(w)
 
-	a, ok, nextDue, err := e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
+	a, ok, nextDue, err := claim()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, nil
@@ -632,7 +696,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 			// wakeup arrived during the entire wait window, perform one final
 			// authoritative indexed check before returning empty.
 			if e.cl.shared() && !wokenOnce {
-				a, ok, _, err = e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
+				a, ok, _, err = claim()
 				if err != nil && ctx.Err() != nil {
 					return nil, false, nil
 				}
@@ -642,7 +706,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 		case <-w.ch:
 			wokenOnce = true
 			fallbackDelay = 250 * time.Millisecond
-			a, ok, nextDue, err = e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
+			a, ok, nextDue, err = claim()
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, false, nil
@@ -657,6 +721,9 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 			}
 			if nextDue > 0 {
 				e.actNotify.ScheduleDue(pStr, ns, taskQueue, nextDue)
+			}
+			if fits != nil {
+				e.actNotify.PassWake(w)
 			}
 		}
 	}

@@ -687,6 +687,20 @@ func (s *Shared) ClaimActivity(
 	reapFn ActivityReapMutator,
 	claimFn ActivityClaimMutator,
 ) (ActivityClaimResult, error) {
+	return s.ClaimActivityRef(ctx, p, ns, taskQueue, identity, ActivityRef{}, maxReap, reapFn, claimFn)
+}
+
+// ClaimActivityRef is ClaimActivity for one named activity: it is claimed if it is
+// still ready on the queue, and nothing else is. The zero ref is any activity.
+func (s *Shared) ClaimActivityRef(
+	ctx context.Context,
+	p Principal,
+	ns, taskQueue, identity string,
+	only ActivityRef,
+	maxReap int,
+	reapFn ActivityReapMutator,
+	claimFn ActivityClaimMutator,
+) (ActivityClaimResult, error) {
 	if s.closed.Load() {
 		return ActivityClaimResult{}, ErrClosed
 	}
@@ -741,6 +755,18 @@ func (s *Shared) ClaimActivity(
 				ORDER BY priority DESC, run_at_ns ASC, scheduled_at_ns ASC, activity_id ASC, run_id ASC
 				LIMIT 1`
 			args = []any{pStr, ns, nowNs}
+		}
+		if only != (ActivityRef{}) {
+			q = `SELECT activity_id, run_id, task_queue, lease_epoch
+				FROM tasks_activity_queue
+				WHERE principal = $1
+				  AND namespace = $2
+				  AND activity_id = $3
+				  AND run_id = $4
+				  AND status = '` + ActivityStatusScheduled + `'
+				  AND run_at_ns <= $5
+				  AND ($6 = '' OR task_queue = $6)`
+			args = []any{pStr, ns, only.ActivityID, only.RunID, nowNs, taskQueue}
 		}
 		if s.pg {
 			q += ` FOR UPDATE SKIP LOCKED`
@@ -1921,6 +1947,19 @@ func (s *Shard) ClaimActivity(
 	reapFn ActivityReapMutator,
 	claimFn ActivityClaimMutator,
 ) (ActivityClaimResult, error) {
+	return s.ClaimActivityRef(ctx, ns, taskQueue, identity, ActivityRef{}, maxReap, reapFn, claimFn)
+}
+
+// ClaimActivityRef is ClaimActivity for one named activity: it is claimed if it is
+// still ready on the queue, and nothing else is. The zero ref is any activity.
+func (s *Shard) ClaimActivityRef(
+	ctx context.Context,
+	ns, taskQueue, identity string,
+	only ActivityRef,
+	maxReap int,
+	reapFn ActivityReapMutator,
+	claimFn ActivityClaimMutator,
+) (ActivityClaimResult, error) {
 	if maxReap <= 0 {
 		maxReap = 16
 	}
@@ -1959,6 +1998,18 @@ func (s *Shard) ClaimActivity(
 				ORDER BY q.priority DESC, q.run_at_ns ASC, q.scheduled_at_ns ASC, q.activity_id ASC, q.run_id ASC
 				LIMIT 1`
 			args = []any{ns, nowNs}
+		}
+		if only != (ActivityRef{}) {
+			q = `SELECT q.activity_id, q.run_id, q.task_queue, q.lease_epoch, kv.value
+				FROM tasks_activity_queue q
+				JOIN kv ON kv.key = 'act/' || q.namespace || '/' || q.activity_id || '/' || q.run_id
+				WHERE q.namespace = ?
+				  AND q.activity_id = ?
+				  AND q.run_id = ?
+				  AND q.status = '` + ActivityStatusScheduled + `'
+				  AND q.run_at_ns <= ?
+				  AND (? = '' OR q.task_queue = ?)`
+			args = []any{ns, only.ActivityID, only.RunID, nowNs, taskQueue, taskQueue}
 		}
 		var actID, runID, tq string
 		var curEpoch int64

@@ -618,6 +618,13 @@ func (v View) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, identity
 	return v.en.ClaimNextActivityWait(ctx, ns, taskQueue, identity, lease, wait)
 }
 
+// ClaimFittingActivityWait is ClaimNextActivityWait for a worker that may not take
+// every activity of the queue: fits is asked before one is claimed, and one it says no
+// to stays on the queue untouched.
+func (v View) ClaimFittingActivityWait(ctx context.Context, ns, taskQueue, identity string, lease, wait time.Duration, fits func(*StandaloneActivity) bool) (*StandaloneActivity, bool, error) {
+	return v.en.ClaimFittingActivityWait(ctx, ns, taskQueue, identity, lease, wait, fits)
+}
+
 // CompleteActivity marks a claimed standalone activity succeeded.
 func (v View) CompleteActivity(ns, activityID, runID string, result any, identity string) error {
 	return v.en.CompleteActivity(ns, activityID, runID, result, identity)
