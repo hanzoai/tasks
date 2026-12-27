@@ -47,6 +47,13 @@ const (
 	OpcodeDeliverActivityTask   uint16 = 0x00B1
 	OpcodeDeliverActivityResult uint16 = 0x00B2
 
+	// Realtime event streaming over the shared ZAP connection.
+	// Client → server (Call): subscribe / unsubscribe.
+	// Server → client (Send): push decoded Event JSON envelope.
+	OpcodeSubscribeEvents   uint16 = 0x0091
+	OpcodeUnsubscribeEvents uint16 = 0x0092
+	OpcodeDeliverEvent      uint16 = 0x00B5
+
 	// In-workflow activity scheduling + child workflows (see
 	// schema/tasks.zap § "Worker → server: in-workflow activity
 	// scheduling"). 0x006C (WaitActivityResult) was retired —

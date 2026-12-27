@@ -203,6 +203,12 @@ type Client interface {
 	// 0x0090 as Health.
 	CheckHealth(ctx context.Context, req *CheckHealthRequest) (*CheckHealthResponse, error)
 
+	// SubscribeEvents streams realtime engine events over this client's
+	// shared ZAP connection (Pure-PQ mTLS 1.3 on TCP, Unix socket locally)
+	// using OpcodeSubscribeEvents / OpcodeDeliverEvent /
+	// OpcodeUnsubscribeEvents. Cancel ctx to unsubscribe.
+	SubscribeEvents(ctx context.Context) (<-chan Event, error)
+
 	// Close releases the underlying ZAP connection.
 	Close()
 }
@@ -272,6 +278,12 @@ type clientImpl struct {
 	closeOnce sync.Once
 	closed    bool
 	mu        sync.RWMutex
+
+	eventMu       sync.Mutex
+	eventWired    bool
+	eventNextID   uint64
+	eventSubs     map[uint64]*eventSub
+	eventClosedCh chan struct{}
 }
 
 // Close implements Client.
@@ -280,6 +292,7 @@ func (c *clientImpl) Close() {
 		c.mu.Lock()
 		c.closed = true
 		c.mu.Unlock()
+		c.closeEventSubs()
 		if c.transport != nil {
 			_ = c.transport.Close()
 		}

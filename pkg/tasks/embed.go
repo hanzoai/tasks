@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hanzo.ai/authz/edge"
@@ -2355,7 +2356,73 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		}
 		return out
 	}
+	// Event subscriptions pushed over ZAP (OpcodeSubscribeEvents / OpcodeUnsubscribeEvents).
+	var eventSubsMu sync.Mutex
+	eventSubs := make(map[string]context.CancelFunc)
+	var eventSubSeq atomic.Uint64
+
 	return map[uint16]zap.Handler{
+		client.OpcodeSubscribeEvents: wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
+			if en.disp == nil || en.disp.send == nil {
+				return nil, 503, "event push transport unavailable"
+			}
+			org := en.principal.Org
+			nsFilter := str(req, "namespace")
+			subCtx, cancel := context.WithCancel(context.Background())
+			subID := fmt.Sprintf("ev-%d", eventSubSeq.Add(1))
+
+			eventSubsMu.Lock()
+			eventSubs[subID] = cancel
+			eventSubsMu.Unlock()
+
+			brokerID, ch := en.broker.subscribe()
+			go func() {
+				defer en.broker.unsubscribe(brokerID)
+				defer func() {
+					eventSubsMu.Lock()
+					delete(eventSubs, subID)
+					eventSubsMu.Unlock()
+					cancel()
+				}()
+				for {
+					select {
+					case <-subCtx.Done():
+						return
+					case ev, ok := <-ch:
+						if !ok {
+							return
+						}
+						if org != "" && ev.OrgID != org {
+							continue
+						}
+						if nsFilter != "" && ev.Namespace != "" && ev.Namespace != nsFilter {
+							continue
+						}
+						body, err := json.Marshal(ev)
+						if err != nil {
+							continue
+						}
+						if err := en.disp.send(from, client.OpcodeDeliverEvent, body); err != nil {
+							return
+						}
+					}
+				}
+			}()
+			return map[string]string{"subscription_id": subID}, 200, ""
+		}),
+		client.OpcodeUnsubscribeEvents: wrap(func(_ *engine, req map[string]any) (any, uint32, string) {
+			id := strOr(req, "subscription_id", str(req, "subscriptionId"))
+			eventSubsMu.Lock()
+			cancel, ok := eventSubs[id]
+			if ok {
+				delete(eventSubs, id)
+			}
+			eventSubsMu.Unlock()
+			if ok {
+				cancel()
+			}
+			return map[string]bool{"ok": true}, 200, ""
+		}),
 		opHealth: wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
 			return map[string]any{"service": "tasks", "status": "ok", "namespace": defaultNS}, 200, ""
 		}),
