@@ -557,7 +557,8 @@ func TestActivityScheduler_PostgresListenNotifyAndMissedRecovery(t *testing.T) {
 			t.Skip("PostgreSQL-specific LISTEN/NOTIFY & EXPLAIN test")
 		}
 
-		// Wait for Pod B's single dedicated LISTEN connection to be ready.
+		// Pod B's single LISTEN connection, which starts with its first waiting worker.
+		b.en.ensureActivityListener()
 		dl := time.Now().Add(3 * time.Second)
 		for !b.en.store.shared.ListenHealthy() && time.Now().Before(dl) {
 			time.Sleep(10 * time.Millisecond)
