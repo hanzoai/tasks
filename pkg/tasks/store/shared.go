@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -207,16 +208,37 @@ func (s *Shared) migrate(ctx context.Context) error {
 // postgres reads the engine off the handle's driver. The package it is built in
 // is the whole of the answer; this module links no PostgreSQL driver of its own.
 func postgres(db *sql.DB) bool {
-	t := reflect.TypeOf(db.Driver())
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	cur := db.Driver()
+	for depth := 0; cur != nil && depth < 16; depth++ {
+		t := reflect.TypeOf(cur)
+		for t != nil && t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if t != nil {
+			pkg := t.PkgPath()
+			if strings.HasPrefix(pkg, "github.com/hanzoai/pgx/") ||
+				strings.HasPrefix(pkg, "github.com/jackc/pgx/") ||
+				pkg == "github.com/lib/pq" ||
+				strings.HasPrefix(pkg, "github.com/lib/pq/") {
+				return true
+			}
+		}
+		if rv := reflect.ValueOf(cur); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return false
+		}
+		if p, ok := cur.(interface{ IsPostgres() bool }); ok {
+			return p.IsPostgres()
+		}
+		switch d := cur.(type) {
+		case interface{ Unwrap() driver.Driver }:
+			cur = d.Unwrap()
+		case interface{ Driver() driver.Driver }:
+			cur = d.Driver()
+		default:
+			return false
+		}
 	}
-	if t == nil {
-		return false
-	}
-	pkg := t.PkgPath()
-	return strings.HasPrefix(pkg, "github.com/hanzoai/pgx/") ||
-		strings.HasPrefix(pkg, "github.com/jackc/pgx/")
+	return false
 }
 
 func (s *Shared) schema() []string {
