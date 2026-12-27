@@ -189,3 +189,32 @@ func TestAnAbandonedJobIsOfferedToAWorkerItFits(t *testing.T) {
 		}
 	})
 }
+
+// However many jobs a worker cannot take stand in front, it has the one that fits, and
+// it is asked about each of the others once.
+func TestAJobThatFitsIsFoundBehindManyThatDoNot(t *testing.T) {
+	eachStore(t, func(t *testing.T, en *engine) {
+		const others = readyWindow + 44
+		for i := range others {
+			send(t, en, fmt.Sprintf("job-%03d", i), "cuda")
+		}
+		claim := func() (*StandaloneActivity, bool, int) {
+			asked := 0
+			a, ok, err := en.ClaimFittingActivityWait(context.Background(), "default", "gpu", "mac", 0, 0, func(a *StandaloneActivity) bool {
+				asked++
+				return a.Type.Name == "metal"
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a, ok, asked
+		}
+		if a, ok, asked := claim(); ok || asked != others {
+			t.Fatalf("with nothing that fits: %+v, %v, asked about %d of %d", a, ok, asked, others)
+		}
+		send(t, en, "last", "metal")
+		if a, ok, asked := claim(); !ok || a.Execution.WorkflowId != "last" || asked != others+1 {
+			t.Fatalf("got %+v, %v, asked about %d of %d", a, ok, asked, others+1)
+		}
+	})
+}

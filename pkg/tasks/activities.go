@@ -579,8 +579,12 @@ func (e *engine) isSharedWithoutHealthyListen() bool {
 	return true
 }
 
-// readyWindow is how many ready activities one claim looks at for one that fits.
-const readyWindow = 256
+// A claim looks at the first readyWindow ready activities for one that fits, and
+// further back, to readyMost, while none of a full window did.
+const (
+	readyWindow = 256
+	readyMost   = 4096
+)
 
 // claimFittingActivityOnce claims the first ready activity fits says yes to. Expired
 // leases are reaped first, as every claim does, so an abandoned activity is among the
@@ -591,33 +595,45 @@ func (e *engine) claimFittingActivityOnce(ctx context.Context, ns, taskQueue, id
 		return nil, false, 0, err
 	}
 	e.emitReapedEvents(reaped, true)
-	ready, nextDueNs, nowNs, err := e.store.be.readyActivities(ctx, e.principal, ns, taskQueue, readyWindow)
-	if err != nil {
-		return nil, false, 0, err
-	}
-	for _, r := range ready {
-		var a StandaloneActivity
-		if err := json.Unmarshal(r.Value, &a); err != nil {
-			return nil, false, 0, err
-		}
-		if !fits(&a) {
-			continue
-		}
-		res, err := e.store.be.claimActivityRef(ctx, e.principal, ns, taskQueue, identity, r.ActivityRef, 1, reapActivityMutator, buildClaimMutator(ns, identity, lease))
+	// A wider look starts at the head again: what others took in between moves the rest
+	// forward, so a look that went on from a position could step over one that fits.
+	passed := map[storepkg.ActivityRef]bool{}
+	for window := readyWindow; ; window = min(4*window, readyMost) {
+		ready, nextDueNs, nowNs, err := e.store.be.readyActivities(ctx, e.principal, ns, taskQueue, window)
 		if err != nil {
 			return nil, false, 0, err
 		}
-		got, ok, _, err := e.claimed(ns, lease, res)
-		if err != nil || ok {
-			return got, ok, 0, err
+		for _, r := range ready {
+			if passed[r.ActivityRef] {
+				continue
+			}
+			passed[r.ActivityRef] = true
+			var a StandaloneActivity
+			if err := json.Unmarshal(r.Value, &a); err != nil {
+				return nil, false, 0, err
+			}
+			if !fits(&a) {
+				continue
+			}
+			res, err := e.store.be.claimActivityRef(ctx, e.principal, ns, taskQueue, identity, r.ActivityRef, 1, reapActivityMutator, buildClaimMutator(ns, identity, lease))
+			if err != nil {
+				return nil, false, 0, err
+			}
+			got, ok, _, err := e.claimed(ns, lease, res)
+			if err != nil || ok {
+				return got, ok, 0, err
+			}
+			// Another worker was faster. The next one may still be there.
 		}
-		// Another worker was faster. The next one may still be there.
+		if len(ready) == window && window < readyMost {
+			continue
+		}
+		var nextDue time.Duration
+		if nextDueNs > 0 {
+			nextDue = max(time.Duration(nextDueNs-nowNs), time.Millisecond)
+		}
+		return nil, false, nextDue, nil
 	}
-	var nextDue time.Duration
-	if nextDueNs > 0 {
-		nextDue = max(time.Duration(nextDueNs-nowNs), time.Millisecond)
-	}
-	return nil, false, nextDue, nil
 }
 
 // ClaimNextActivityWait claims immediately when work is ready; otherwise, when
