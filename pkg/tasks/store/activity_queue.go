@@ -86,6 +86,7 @@ type ActivityWakeup struct {
 	RunAtNs   int64  `json:"r,omitempty"` // > now ⇒ arm next-due timer instead of immediate claim
 	Count     int    `json:"c,omitempty"` // number of ready items (<=0 treated as 1)
 	Reconcile bool   `json:"x,omitempty"` // true after LISTEN reconnect ⇒ wake all waiters
+	Cascade   bool   `json:"k,omitempty"` // true when an unknown batch became ready (e.g. queue resume)
 }
 
 // ActivityQueueAction describes how MutateActivity updates tasks_activity_queue.
@@ -180,7 +181,9 @@ type ActivityMutator func(rawAct []byte, qEntry *ActivityQueueEntry, now time.Ti
 func NewLeaseToken() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	var dst [32]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
 }
 
 func isActivityTerminalStatus(status string) bool {
@@ -523,28 +526,31 @@ func sleepRetry(ctx context.Context, attempt int) {
 	}
 }
 
+func (s *Shared) upsertQueueRow(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry) error {
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		stmt = s.stmts.upsertQ
+	}
+	_, err := execTxStmt(ctx, tx, stmt, sqlSharedUpsertQ,
+		e.Principal.String(), e.Namespace, e.ActivityID, e.RunID, e.TaskQueue, e.Status,
+		e.Priority, e.ScheduledAtNs, e.RunAtNs, e.LeaseExpiresNs,
+		e.LeaseEpoch, e.LeaseToken, e.Identity, e.Attempt, e.MaxAttempts,
+		e.HeartbeatNs, e.UpdatedAtNs,
+	)
+	return err
+}
+
+func (s *Shared) deleteQueueRow(ctx context.Context, tx *sql.Tx, p Principal, ns, actID, runID string) error {
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		stmt = s.stmts.delQ
+	}
+	_, err := execTxStmt(ctx, tx, stmt, sqlSharedDelQ, p.String(), ns, actID, runID)
+	return err
+}
+
 func upsertQueueRowTx(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry) error {
-	_, err := tx.ExecContext(ctx, `
-		INSERT INTO tasks_activity_queue (
-			principal, namespace, activity_id, run_id, task_queue, status,
-			priority, scheduled_at_ns, run_at_ns, lease_expires_ns,
-			lease_epoch, lease_token, identity, attempt, max_attempts,
-			heartbeat_ns, updated_at_ns
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-		ON CONFLICT (principal, namespace, activity_id, run_id) DO UPDATE SET
-			task_queue       = excluded.task_queue,
-			status           = excluded.status,
-			priority         = excluded.priority,
-			scheduled_at_ns  = excluded.scheduled_at_ns,
-			run_at_ns        = excluded.run_at_ns,
-			lease_expires_ns = excluded.lease_expires_ns,
-			lease_epoch      = excluded.lease_epoch,
-			lease_token      = excluded.lease_token,
-			identity         = excluded.identity,
-			attempt          = excluded.attempt,
-			max_attempts     = excluded.max_attempts,
-			heartbeat_ns     = excluded.heartbeat_ns,
-			updated_at_ns    = excluded.updated_at_ns`,
+	_, err := tx.ExecContext(ctx, sqlSharedUpsertQ,
 		e.Principal.String(), e.Namespace, e.ActivityID, e.RunID, e.TaskQueue, e.Status,
 		e.Priority, e.ScheduledAtNs, e.RunAtNs, e.LeaseExpiresNs,
 		e.LeaseEpoch, e.LeaseToken, e.Identity, e.Attempt, e.MaxAttempts,
@@ -554,10 +560,7 @@ func upsertQueueRowTx(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry) err
 }
 
 func deleteQueueRowTx(ctx context.Context, tx *sql.Tx, p Principal, ns, actID, runID string) error {
-	_, err := tx.ExecContext(ctx,
-		`DELETE FROM tasks_activity_queue WHERE principal = $1 AND namespace = $2 AND activity_id = $3 AND run_id = $4`,
-		p.String(), ns, actID, runID,
-	)
+	_, err := tx.ExecContext(ctx, sqlSharedDelQ, p.String(), ns, actID, runID)
 	return err
 }
 
@@ -588,37 +591,33 @@ func (s *Shared) EnqueueActivity(
 			return err
 		}
 		pStr := p.String()
+		var putKVStmt, putIdemStmt, getKVStmt *sql.Stmt
+		if s.stmts != nil {
+			putKVStmt = s.stmts.putKV
+			putIdemStmt = s.stmts.putIdem
+			getKVStmt = s.stmts.getKV
+		}
 		if idemKey != "" {
 			if _, err := s.check(idemKey); err != nil {
 				return err
 			}
 			// Atomic idempotency claim: ON CONFLICT DO NOTHING blocks on PG until a
 			// concurrent inserter commits, then yields 0 rows so we return the winner.
-			res, err := tx.ExecContext(ctx,
-				`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ('aidem', $1, $2, $3, $4)
-				 ON CONFLICT (kind, principal, key) DO NOTHING`,
-				pStr, idemKey, idemJSON, nowNs,
-			)
+			res, err := execTxStmt(ctx, tx, putIdemStmt, sqlSharedPutIdem, pStr, idemKey, idemJSON, nowNs)
 			if err != nil {
 				return err
 			}
 			affected, _ := res.RowsAffected()
 			if affected == 0 {
 				var prevIdem []byte
-				if err := tx.QueryRowContext(ctx,
-					`SELECT value FROM tasks_kv WHERE kind = 'aidem' AND principal = $1 AND key = $2`,
-					pStr, idemKey,
-				).Scan(&prevIdem); err == nil {
+				if err := queryRowTxStmt(ctx, tx, getKVStmt, sqlSharedGetKV, "aidem", pStr, idemKey).Scan(&prevIdem); err == nil {
 					var idRec struct {
 						RunId string `json:"runId"`
 					}
 					if json.Unmarshal(prevIdem, &idRec) == nil && idRec.RunId != "" {
-						prevActKey := fmt.Sprintf("act/%s/%s/%s", entry.Namespace, entry.ActivityID, idRec.RunId)
+						prevActKey := "act/" + entry.Namespace + "/" + entry.ActivityID + "/" + idRec.RunId
 						var existing []byte
-						if err := tx.QueryRowContext(ctx,
-							`SELECT value FROM tasks_kv WHERE kind = 'act' AND principal = $1 AND key = $2`,
-							pStr, prevActKey,
-						).Scan(&existing); err == nil {
+						if err := queryRowTxStmt(ctx, tx, getKVStmt, sqlSharedGetKV, "act", pStr, prevActKey).Scan(&existing); err == nil {
 							out.Created = false
 							out.Value = existing
 							return nil
@@ -626,34 +625,23 @@ func (s *Shared) EnqueueActivity(
 					}
 				}
 				// Prior activity row was purged; overwrite aidem with the new run.
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE tasks_kv SET value = $1, upd = $2 WHERE kind = 'aidem' AND principal = $3 AND key = $4`,
-					idemJSON, nowNs, pStr, idemKey,
-				); err != nil {
+				if _, err := execTxStmt(ctx, tx, putKVStmt, sqlSharedPutKV, "aidem", pStr, idemKey, idemJSON, nowNs); err != nil {
 					return err
 				}
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ('act', $1, $2, $3, $4)
-			 ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
-			pStr, actKey, actJSON, nowNs,
-		); err != nil {
+		if _, err := execTxStmt(ctx, tx, putKVStmt, sqlSharedPutKV, "act", pStr, actKey, actJSON, nowNs); err != nil {
 			return err
 		}
 		if histKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ('ahist', $1, $2, $3, $4)
-				 ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
-				pStr, histKey, histJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlSharedPutKV, "ahist", pStr, histKey, histJSON, nowNs); err != nil {
 				return err
 			}
 		}
 		entry.Principal = p
 		entry.UpdatedAtNs = nowNs
-		if err := upsertQueueRowTx(ctx, tx, entry); err != nil {
+		if err := s.upsertQueueRow(ctx, tx, entry); err != nil {
 			return err
 		}
 		runAtHint := int64(0)
@@ -718,97 +706,107 @@ func (s *Shared) ClaimActivity(
 
 		// 2. Indexed single-row atomic claim on tasks_activity_queue (pure partial
 		// index scan; never touches tasks_kv when empty).
-		var q string
-		var args []any
-		if taskQueue != "" {
-			q = `SELECT activity_id, run_id, task_queue, lease_epoch
-				FROM tasks_activity_queue
-				WHERE principal = $1
-				  AND namespace = $2
-				  AND task_queue = $3
-				  AND status = '` + ActivityStatusScheduled + `'
-				  AND run_at_ns <= $4
-				ORDER BY priority DESC, run_at_ns ASC, scheduled_at_ns ASC, activity_id ASC, run_id ASC
-				LIMIT 1`
-			args = []any{pStr, ns, taskQueue, nowNs}
-		} else {
-			q = `SELECT activity_id, run_id, task_queue, lease_epoch
-				FROM tasks_activity_queue
-				WHERE principal = $1
-				  AND namespace = $2
-				  AND status = '` + ActivityStatusScheduled + `'
-				  AND run_at_ns <= $3
-				ORDER BY priority DESC, run_at_ns ASC, scheduled_at_ns ASC, activity_id ASC, run_id ASC
-				LIMIT 1`
-			args = []any{pStr, ns, nowNs}
-		}
-		if s.pg {
-			q += ` FOR UPDATE SKIP LOCKED`
-		}
-
 		var actID, runID, tq string
 		var curEpoch int64
-		err = tx.QueryRowContext(ctx, q, args...).Scan(&actID, &runID, &tq, &curEpoch)
-		if errors.Is(err, sql.ErrNoRows) {
-			nextDue, nerr := s.nextDueTx(ctx, tx, pStr, ns, taskQueue, nowNs)
-			if nerr != nil {
-				return nerr
+		var rawAct []byte
+
+		var claimStmt, getKVStmt, updClaimedStmt, updActStmt, putKVStmt *sql.Stmt
+		if s.stmts != nil {
+			if taskQueue != "" {
+				claimStmt = s.stmts.claimQ
+			} else {
+				claimStmt = s.stmts.claimAny
 			}
-			out.NextDueNs = nextDue
-			return nil
-		}
-		if err != nil {
-			return err
+			getKVStmt = s.stmts.getKV
+			updClaimedStmt = s.stmts.updClaimedQ
+			updActStmt = s.stmts.updActKV
+			putKVStmt = s.stmts.putKV
 		}
 
-		actKey := fmt.Sprintf("act/%s/%s/%s", ns, actID, runID)
-		var rawAct []byte
-		if err := tx.QueryRowContext(ctx,
-			`SELECT value FROM tasks_kv WHERE kind = 'act' AND principal = $1 AND key = $2`,
-			pStr, actKey,
-		).Scan(&rawAct); err != nil {
+		if !s.pg {
+			// SQLite: single LEFT JOIN fetches queue row + act JSON in one statement.
+			var row *sql.Row
+			if taskQueue != "" {
+				row = queryRowTxStmt(ctx, tx, claimStmt, sqlSharedClaimQSQLite, pStr, ns, taskQueue, nowNs)
+			} else {
+				row = queryRowTxStmt(ctx, tx, claimStmt, sqlSharedClaimAnySQLite, pStr, ns, nowNs)
+			}
+			err = row.Scan(&actID, &runID, &tq, &curEpoch, &rawAct)
 			if errors.Is(err, sql.ErrNoRows) {
-				// Orphan queue entry (activity row deleted); clean it up.
-				_ = deleteQueueRowTx(ctx, tx, p, ns, actID, runID)
+				nextDue, nerr := s.nextDueTx(ctx, tx, pStr, ns, taskQueue, nowNs)
+				if nerr != nil {
+					return nerr
+				}
+				out.NextDueNs = nextDue
 				return nil
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			if rawAct == nil {
+				// Orphan queue entry (activity row deleted); clean it up.
+				_ = s.deleteQueueRow(ctx, tx, p, ns, actID, runID)
+				return nil
+			}
+		} else {
+			var row *sql.Row
+			if taskQueue != "" {
+				q := `SELECT activity_id, run_id, task_queue, lease_epoch
+					FROM tasks_activity_queue
+					WHERE principal = $1 AND namespace = $2 AND task_queue = $3
+					  AND status = '` + ActivityStatusScheduled + `' AND run_at_ns <= $4
+					ORDER BY priority DESC, run_at_ns ASC, scheduled_at_ns ASC, activity_id ASC, run_id ASC
+					LIMIT 1 FOR UPDATE SKIP LOCKED`
+				row = queryRowTxStmt(ctx, tx, claimStmt, q, pStr, ns, taskQueue, nowNs)
+			} else {
+				q := `SELECT activity_id, run_id, task_queue, lease_epoch
+					FROM tasks_activity_queue
+					WHERE principal = $1 AND namespace = $2
+					  AND status = '` + ActivityStatusScheduled + `' AND run_at_ns <= $3
+					ORDER BY priority DESC, run_at_ns ASC, scheduled_at_ns ASC, activity_id ASC, run_id ASC
+					LIMIT 1 FOR UPDATE SKIP LOCKED`
+				row = queryRowTxStmt(ctx, tx, claimStmt, q, pStr, ns, nowNs)
+			}
+			err = row.Scan(&actID, &runID, &tq, &curEpoch)
+			if errors.Is(err, sql.ErrNoRows) {
+				nextDue, nerr := s.nextDueTx(ctx, tx, pStr, ns, taskQueue, nowNs)
+				if nerr != nil {
+					return nerr
+				}
+				out.NextDueNs = nextDue
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			actKey := "act/" + ns + "/" + actID + "/" + runID
+			if err := queryRowTxStmt(ctx, tx, getKVStmt, sqlSharedGetKV, "act", pStr, actKey).Scan(&rawAct); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					_ = s.deleteQueueRow(ctx, tx, p, ns, actID, runID)
+					return nil
+				}
+				return err
+			}
 		}
 
+		actKey := "act/" + ns + "/" + actID + "/" + runID
 		newEpoch := curEpoch + 1
 		newToken := NewLeaseToken()
 		actJSON, histKey, histJSON, leaseExpiresNs, heartbeatNs, err := claimFn(rawAct, newEpoch, newToken, now)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks_activity_queue
-			SET status = $1,
-			    identity = $2,
-			    run_at_ns = 0,
-			    lease_expires_ns = $3,
-			    lease_epoch = $4,
-			    lease_token = $5,
-			    heartbeat_ns = $6,
-			    updated_at_ns = $7
-			WHERE principal = $8 AND namespace = $9 AND activity_id = $10 AND run_id = $11`,
+		if _, err := execTxStmt(ctx, tx, updClaimedStmt, sqlSharedUpdClaimed,
 			ActivityStatusStarted, identity, leaseExpiresNs, newEpoch, newToken, heartbeatNs, nowNs,
 			pStr, ns, actID, runID,
 		); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tasks_kv SET value = $1, upd = $2 WHERE kind = 'act' AND principal = $3 AND key = $4`,
-			actJSON, nowNs, pStr, actKey,
-		); err != nil {
+		if _, err := execTxStmt(ctx, tx, updActStmt, sqlSharedUpdActKV, actJSON, nowNs, pStr, actKey); err != nil {
 			return err
 		}
 		if histKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ('ahist', $1, $2, $3, $4)
-				 ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
-				pStr, histKey, histJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlSharedPutKV, "ahist", pStr, histKey, histJSON, nowNs); err != nil {
 				return err
 			}
 		}
@@ -856,42 +854,46 @@ func (s *Shared) reapExpiredTx(
 		return nil, nil
 	}
 	pStr := p.String()
-	var q string
-	var args []any
+	var reapStmt *sql.Stmt
+	if s.stmts != nil {
+		if taskQueue != "" {
+			reapStmt = s.stmts.reapQ
+		} else {
+			reapStmt = s.stmts.reapAny
+		}
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
 	if taskQueue != "" {
-		q = `SELECT activity_id, run_id, task_queue
+		q := `SELECT activity_id, run_id, task_queue
 			FROM tasks_activity_queue
-			WHERE principal = $1
-			  AND namespace = $2
-			  AND task_queue = $3
+			WHERE principal = $1 AND namespace = $2 AND task_queue = $3
 			  AND status = '` + ActivityStatusStarted + `'
-			  AND lease_expires_ns > 0
-			  AND lease_expires_ns < $4
-			ORDER BY lease_expires_ns ASC
-			LIMIT $5`
-		args = []any{pStr, ns, taskQueue, nowNs, limit}
+			  AND lease_expires_ns > 0 AND lease_expires_ns < $4
+			ORDER BY lease_expires_ns ASC LIMIT $5`
+		if s.pg {
+			q += ` FOR UPDATE SKIP LOCKED`
+		}
+		rows, err = queryTxStmt(ctx, tx, reapStmt, q, pStr, ns, taskQueue, nowNs, limit)
 	} else {
-		q = `SELECT activity_id, run_id, task_queue
+		q := `SELECT activity_id, run_id, task_queue
 			FROM tasks_activity_queue
-			WHERE principal = $1
-			  AND namespace = $2
+			WHERE principal = $1 AND namespace = $2
 			  AND status = '` + ActivityStatusStarted + `'
-			  AND lease_expires_ns > 0
-			  AND lease_expires_ns < $3
-			ORDER BY lease_expires_ns ASC
-			LIMIT $4`
-		args = []any{pStr, ns, nowNs, limit}
+			  AND lease_expires_ns > 0 AND lease_expires_ns < $3
+			ORDER BY lease_expires_ns ASC LIMIT $4`
+		if s.pg {
+			q += ` FOR UPDATE SKIP LOCKED`
+		}
+		rows, err = queryTxStmt(ctx, tx, reapStmt, q, pStr, ns, nowNs, limit)
 	}
-	if s.pg {
-		q += ` FOR UPDATE SKIP LOCKED`
-	}
-
-	type expiredRow struct {
-		actID, runID, tq string
-	}
-	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
+	}
+	type expiredRow struct {
+		actID, runID, tq string
 	}
 	var batch []expiredRow
 	for rows.Next() {
@@ -1143,38 +1145,20 @@ func (s *Shared) ReapExpiredActivitiesGlobal(
 
 func (s *Shared) nextDueTx(ctx context.Context, tx *sql.Tx, pStr, ns, taskQueue string, nowNs int64) (int64, error) {
 	var schedDue, leaseDue sql.NullInt64
-	if taskQueue != "" {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(run_at_ns) FROM tasks_activity_queue
-			 WHERE principal = $1 AND namespace = $2 AND task_queue = $3
-			   AND status = '`+ActivityStatusScheduled+`' AND run_at_ns > $4`,
-			pStr, ns, taskQueue, nowNs,
-		).Scan(&schedDue); err != nil {
-			return 0, err
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		if taskQueue != "" {
+			stmt = s.stmts.nextDueQ
+		} else {
+			stmt = s.stmts.nextDueAny
 		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(lease_expires_ns) FROM tasks_activity_queue
-			 WHERE principal = $1 AND namespace = $2 AND task_queue = $3
-			   AND status = '`+ActivityStatusStarted+`' AND lease_expires_ns > 0`,
-			pStr, ns, taskQueue,
-		).Scan(&leaseDue); err != nil {
+	}
+	if taskQueue != "" {
+		if err := queryRowTxStmt(ctx, tx, stmt, sqlSharedNextDueQ, pStr, ns, taskQueue, nowNs).Scan(&schedDue, &leaseDue); err != nil {
 			return 0, err
 		}
 	} else {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(run_at_ns) FROM tasks_activity_queue
-			 WHERE principal = $1 AND namespace = $2
-			   AND status = '`+ActivityStatusScheduled+`' AND run_at_ns > $3`,
-			pStr, ns, nowNs,
-		).Scan(&schedDue); err != nil {
-			return 0, err
-		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(lease_expires_ns) FROM tasks_activity_queue
-			 WHERE principal = $1 AND namespace = $2
-			   AND status = '`+ActivityStatusStarted+`' AND lease_expires_ns > 0`,
-			pStr, ns,
-		).Scan(&leaseDue); err != nil {
+		if err := queryRowTxStmt(ctx, tx, stmt, sqlSharedNextDueAny, pStr, ns, nowNs).Scan(&schedDue, &leaseDue); err != nil {
 			return 0, err
 		}
 	}
@@ -1225,7 +1209,7 @@ func (s *Shared) MutateActivity(
 	}
 	s.actQueries.Add(1)
 	pStr := p.String()
-	actKey := fmt.Sprintf("act/%s/%s/%s", ns, activityID, runID)
+	actKey := "act/" + ns + "/" + activityID + "/" + runID
 	var updated []byte
 	var wakeup *ActivityWakeup
 	err := s.runTx(ctx, func(tx *sql.Tx) error {
@@ -1235,69 +1219,106 @@ func (s *Shared) MutateActivity(
 		}
 		now := time.Unix(0, nowNs).UTC()
 
-		selKV := `SELECT value FROM tasks_kv WHERE kind = 'act' AND principal = $1 AND key = $2`
-		if s.pg {
-			selKV += ` FOR UPDATE`
-		}
-		var rawAct []byte
-		err = tx.QueryRowContext(ctx, selKV, pStr, actKey).Scan(&rawAct)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errors.New("activity not found")
-		}
-		if err != nil {
-			return err
+		var (
+			rawAct []byte
+			qe     ActivityQueueEntry
+			qePtr  *ActivityQueueEntry
+		)
+		var selActStmt, selQStmt, selActAndQStmt, updActStmt, putKVStmt *sql.Stmt
+		if s.stmts != nil {
+			selActStmt = s.stmts.selActForUpd
+			selQStmt = s.stmts.selQForUpd
+			selActAndQStmt = s.stmts.selActAndQ
+			updActStmt = s.stmts.updActKV
+			putKVStmt = s.stmts.putKV
 		}
 
-		selQ := `SELECT task_queue, status, priority, scheduled_at_ns, run_at_ns, lease_expires_ns,
-		                lease_epoch, lease_token, identity, attempt, max_attempts, heartbeat_ns, updated_at_ns
-		         FROM tasks_activity_queue
-		         WHERE principal = $1 AND namespace = $2 AND activity_id = $3 AND run_id = $4`
-		if s.pg {
-			selQ += ` FOR UPDATE`
-		}
-		var qe ActivityQueueEntry
-		var qePtr *ActivityQueueEntry
-		err = tx.QueryRowContext(ctx, selQ, pStr, ns, activityID, runID).Scan(
-			&qe.TaskQueue, &qe.Status, &qe.Priority, &qe.ScheduledAtNs, &qe.RunAtNs, &qe.LeaseExpiresNs,
-			&qe.LeaseEpoch, &qe.LeaseToken, &qe.Identity, &qe.Attempt, &qe.MaxAttempts, &qe.HeartbeatNs, &qe.UpdatedAtNs,
-		)
-		if err == nil {
-			qe.Principal = p
-			qe.Namespace = ns
-			qe.ActivityID = activityID
-			qe.RunID = runID
-			qePtr = &qe
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
+		if !s.pg {
+			var (
+				qTQ, qStatus, qToken, qIdent                                                     sql.NullString
+				qPrio, qSched, qRunAt, qLeaseExp, qEpoch, qAttempt, qMaxAtt, qHeartbeat, qUpdAt sql.NullInt64
+			)
+			err = queryRowTxStmt(ctx, tx, selActAndQStmt, sqlSharedSelActAndQSQLite, ns, activityID, runID, pStr, actKey).Scan(
+				&rawAct,
+				&qTQ, &qStatus, &qPrio, &qSched, &qRunAt, &qLeaseExp,
+				&qEpoch, &qToken, &qIdent, &qAttempt, &qMaxAtt, &qHeartbeat, &qUpdAt,
+			)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errors.New("activity not found")
+			}
+			if err != nil {
+				return err
+			}
+			if qStatus.Valid {
+				qe = ActivityQueueEntry{
+					Principal:      p,
+					Namespace:      ns,
+					ActivityID:     activityID,
+					RunID:          runID,
+					TaskQueue:      qTQ.String,
+					Status:         qStatus.String,
+					Priority:       int(qPrio.Int64),
+					ScheduledAtNs:  qSched.Int64,
+					RunAtNs:        qRunAt.Int64,
+					LeaseExpiresNs: qLeaseExp.Int64,
+					LeaseEpoch:     qEpoch.Int64,
+					LeaseToken:     qToken.String,
+					Identity:       qIdent.String,
+					Attempt:        int(qAttempt.Int64),
+					MaxAttempts:    int(qMaxAtt.Int64),
+					HeartbeatNs:    qHeartbeat.Int64,
+					UpdatedAtNs:    qUpdAt.Int64,
+				}
+				qePtr = &qe
+			}
+		} else {
+			selKV := `SELECT value FROM tasks_kv WHERE kind = 'act' AND principal = $1 AND key = $2 FOR UPDATE`
+			err = queryRowTxStmt(ctx, tx, selActStmt, selKV, pStr, actKey).Scan(&rawAct)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errors.New("activity not found")
+			}
+			if err != nil {
+				return err
+			}
+			selQ := `SELECT task_queue, status, priority, scheduled_at_ns, run_at_ns, lease_expires_ns,
+			                lease_epoch, lease_token, identity, attempt, max_attempts, heartbeat_ns, updated_at_ns
+			         FROM tasks_activity_queue
+			         WHERE principal = $1 AND namespace = $2 AND activity_id = $3 AND run_id = $4 FOR UPDATE`
+			err = queryRowTxStmt(ctx, tx, selQStmt, selQ, pStr, ns, activityID, runID).Scan(
+				&qe.TaskQueue, &qe.Status, &qe.Priority, &qe.ScheduledAtNs, &qe.RunAtNs, &qe.LeaseExpiresNs,
+				&qe.LeaseEpoch, &qe.LeaseToken, &qe.Identity, &qe.Attempt, &qe.MaxAttempts, &qe.HeartbeatNs, &qe.UpdatedAtNs,
+			)
+			if err == nil {
+				qe.Principal = p
+				qe.Namespace = ns
+				qe.ActivityID = activityID
+				qe.RunID = runID
+				qePtr = &qe
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
 
 		plan, err := mutateFn(rawAct, qePtr, now)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tasks_kv SET value = $1, upd = $2 WHERE kind = 'act' AND principal = $3 AND key = $4`,
-			plan.ActJSON, nowNs, pStr, actKey,
-		); err != nil {
+		if _, err := execTxStmt(ctx, tx, updActStmt, sqlSharedUpdActKV, plan.ActJSON, nowNs, pStr, actKey); err != nil {
 			return err
 		}
 		if plan.HistKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ('ahist', $1, $2, $3, $4)
-				 ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
-				pStr, plan.HistKey, plan.HistJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlSharedPutKV, "ahist", pStr, plan.HistKey, plan.HistJSON, nowNs); err != nil {
 				return err
 			}
 		}
 		if plan.Action == ActivityQueueDelete {
-			if err := deleteQueueRowTx(ctx, tx, p, ns, activityID, runID); err != nil {
+			if err := s.deleteQueueRow(ctx, tx, p, ns, activityID, runID); err != nil {
 				return err
 			}
 		} else {
 			plan.Entry.Principal = p
 			plan.Entry.UpdatedAtNs = nowNs
-			if err := upsertQueueRowTx(ctx, tx, plan.Entry); err != nil {
+			if err := s.upsertQueueRow(ctx, tx, plan.Entry); err != nil {
 				return err
 			}
 		}
@@ -1705,28 +1726,31 @@ func (s *Shard) runWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	}
 }
 
+func (s *Shard) upsertQueueRow(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry) error {
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		stmt = s.stmts.upsertQ
+	}
+	_, err := execTxStmt(ctx, tx, stmt, sqlShardUpsertQ,
+		e.Namespace, e.ActivityID, e.RunID, e.TaskQueue, e.Status,
+		e.Priority, e.ScheduledAtNs, e.RunAtNs, e.LeaseExpiresNs,
+		e.LeaseEpoch, e.LeaseToken, e.Identity, e.Attempt, e.MaxAttempts,
+		e.HeartbeatNs, e.UpdatedAtNs,
+	)
+	return err
+}
+
+func (s *Shard) deleteQueueRow(ctx context.Context, tx *sql.Tx, ns, actID, runID string) error {
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		stmt = s.stmts.delQ
+	}
+	_, err := execTxStmt(ctx, tx, stmt, sqlShardDelQ, ns, actID, runID)
+	return err
+}
+
 func upsertShardQueueRowTx(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry) error {
-	_, err := tx.ExecContext(ctx, `
-		INSERT INTO tasks_activity_queue (
-			namespace, activity_id, run_id, task_queue, status,
-			priority, scheduled_at_ns, run_at_ns, lease_expires_ns,
-			lease_epoch, lease_token, identity, attempt, max_attempts,
-			heartbeat_ns, updated_at_ns
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT (namespace, activity_id, run_id) DO UPDATE SET
-			task_queue       = excluded.task_queue,
-			status           = excluded.status,
-			priority         = excluded.priority,
-			scheduled_at_ns  = excluded.scheduled_at_ns,
-			run_at_ns        = excluded.run_at_ns,
-			lease_expires_ns = excluded.lease_expires_ns,
-			lease_epoch      = excluded.lease_epoch,
-			lease_token      = excluded.lease_token,
-			identity         = excluded.identity,
-			attempt          = excluded.attempt,
-			max_attempts     = excluded.max_attempts,
-			heartbeat_ns     = excluded.heartbeat_ns,
-			updated_at_ns    = excluded.updated_at_ns`,
+	_, err := tx.ExecContext(ctx, sqlShardUpsertQ,
 		e.Namespace, e.ActivityID, e.RunID, e.TaskQueue, e.Status,
 		e.Priority, e.ScheduledAtNs, e.RunAtNs, e.LeaseExpiresNs,
 		e.LeaseEpoch, e.LeaseToken, e.Identity, e.Attempt, e.MaxAttempts,
@@ -1736,10 +1760,7 @@ func upsertShardQueueRowTx(ctx context.Context, tx *sql.Tx, e ActivityQueueEntry
 }
 
 func deleteShardQueueRowTx(ctx context.Context, tx *sql.Tx, ns, actID, runID string) error {
-	_, err := tx.ExecContext(ctx,
-		`DELETE FROM tasks_activity_queue WHERE namespace = ? AND activity_id = ? AND run_id = ?`,
-		ns, actID, runID,
-	)
+	_, err := tx.ExecContext(ctx, sqlShardDelQ, ns, actID, runID)
 	return err
 }
 
@@ -1860,17 +1881,22 @@ func (s *Shard) EnqueueActivity(
 		if err != nil {
 			return err
 		}
+		var getKVStmt, putKVStmt *sql.Stmt
+		if s.stmts != nil {
+			getKVStmt = s.stmts.getKV
+			putKVStmt = s.stmts.putKV
+		}
 		if idemKey != "" {
 			var prevIdem []byte
-			err := tx.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?`, idemKey).Scan(&prevIdem)
+			err := queryRowTxStmt(ctx, tx, getKVStmt, sqlShardGetKV, idemKey).Scan(&prevIdem)
 			if err == nil {
 				var idRec struct {
 					RunId string `json:"runId"`
 				}
 				if json.Unmarshal(prevIdem, &idRec) == nil && idRec.RunId != "" {
-					prevActKey := fmt.Sprintf("act/%s/%s/%s", entry.Namespace, entry.ActivityID, idRec.RunId)
+					prevActKey := "act/" + entry.Namespace + "/" + entry.ActivityID + "/" + idRec.RunId
 					var existing []byte
-					if err := tx.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?`, prevActKey).Scan(&existing); err == nil {
+					if err := queryRowTxStmt(ctx, tx, getKVStmt, sqlShardGetKV, prevActKey).Scan(&existing); err == nil {
 						out.Created = false
 						out.Value = existing
 						return nil
@@ -1879,30 +1905,21 @@ func (s *Shard) EnqueueActivity(
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO kv (key, value, upd) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd`,
-				idemKey, idemJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlShardPutKV, idemKey, idemJSON, nowNs); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO kv (key, value, upd) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd`,
-			actKey, actJSON, nowNs,
-		); err != nil {
+		if _, err := execTxStmt(ctx, tx, putKVStmt, sqlShardPutKV, actKey, actJSON, nowNs); err != nil {
 			return err
 		}
 		if histKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO kv (key, value, upd) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd`,
-				histKey, histJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlShardPutKV, histKey, histJSON, nowNs); err != nil {
 				return err
 			}
 		}
 		entry.Principal = s.principal
 		entry.UpdatedAtNs = nowNs
-		if err := upsertShardQueueRowTx(ctx, tx, entry); err != nil {
+		if err := s.upsertQueueRow(ctx, tx, entry); err != nil {
 			return err
 		}
 		out.Created = true
@@ -1936,36 +1953,29 @@ func (s *Shard) ClaimActivity(
 		}
 		out.Reaped = reaped
 
-		var q string
-		var args []any
-		if taskQueue != "" {
-			q = `SELECT q.activity_id, q.run_id, q.task_queue, q.lease_epoch, kv.value
-				FROM tasks_activity_queue q
-				JOIN kv ON kv.key = 'act/' || q.namespace || '/' || q.activity_id || '/' || q.run_id
-				WHERE q.namespace = ?
-				  AND q.task_queue = ?
-				  AND q.status = '` + ActivityStatusScheduled + `'
-				  AND q.run_at_ns <= ?
-				ORDER BY q.priority DESC, q.run_at_ns ASC, q.scheduled_at_ns ASC, q.activity_id ASC, q.run_id ASC
-				LIMIT 1`
-			args = []any{ns, taskQueue, nowNs}
-		} else {
-			q = `SELECT q.activity_id, q.run_id, q.task_queue, q.lease_epoch, kv.value
-				FROM tasks_activity_queue q
-				JOIN kv ON kv.key = 'act/' || q.namespace || '/' || q.activity_id || '/' || q.run_id
-				WHERE q.namespace = ?
-				  AND q.status = '` + ActivityStatusScheduled + `'
-				  AND q.run_at_ns <= ?
-				ORDER BY q.priority DESC, q.run_at_ns ASC, q.scheduled_at_ns ASC, q.activity_id ASC, q.run_id ASC
-				LIMIT 1`
-			args = []any{ns, nowNs}
+		var claimStmt, updClaimedStmt, updKVStmt, putKVStmt *sql.Stmt
+		if s.stmts != nil {
+			if taskQueue != "" {
+				claimStmt = s.stmts.claimQ
+			} else {
+				claimStmt = s.stmts.claimAny
+			}
+			updClaimedStmt = s.stmts.updClaimedQ
+			updKVStmt = s.stmts.updKV
+			putKVStmt = s.stmts.putKV
 		}
 		var actID, runID, tq string
 		var curEpoch int64
 		var rawAct []byte
-		err = tx.QueryRowContext(ctx, q, args...).Scan(&actID, &runID, &tq, &curEpoch, &rawAct)
+		var row *sql.Row
+		if taskQueue != "" {
+			row = queryRowTxStmt(ctx, tx, claimStmt, sqlShardClaimQ, ns, taskQueue, nowNs)
+		} else {
+			row = queryRowTxStmt(ctx, tx, claimStmt, sqlShardClaimAny, ns, nowNs)
+		}
+		err = row.Scan(&actID, &runID, &tq, &curEpoch, &rawAct)
 		if errors.Is(err, sql.ErrNoRows) {
-			nextDue, nerr := shardNextDueTx(ctx, tx, ns, taskQueue, nowNs)
+			nextDue, nerr := s.nextDueTx(ctx, tx, ns, taskQueue, nowNs)
 			if nerr != nil {
 				return nerr
 			}
@@ -1982,31 +1992,18 @@ func (s *Shard) ClaimActivity(
 		if err != nil {
 			return err
 		}
-		actKey := fmt.Sprintf("act/%s/%s/%s", ns, actID, runID)
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks_activity_queue
-			SET status = ?,
-			    identity = ?,
-			    run_at_ns = 0,
-			    lease_expires_ns = ?,
-			    lease_epoch = ?,
-			    lease_token = ?,
-			    heartbeat_ns = ?,
-			    updated_at_ns = ?
-			WHERE namespace = ? AND activity_id = ? AND run_id = ?`,
+		actKey := "act/" + ns + "/" + actID + "/" + runID
+		if _, err := execTxStmt(ctx, tx, updClaimedStmt, sqlShardUpdClaimed,
 			ActivityStatusStarted, identity, leaseExpiresNs, newEpoch, newToken, heartbeatNs, nowNs,
 			ns, actID, runID,
 		); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE kv SET value = ?, upd = ? WHERE key = ?`, actJSON, nowNs, actKey); err != nil {
+		if _, err := execTxStmt(ctx, tx, updKVStmt, sqlShardUpdKV, actJSON, nowNs, actKey); err != nil {
 			return err
 		}
 		if histKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO kv (key, value, upd) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd`,
-				histKey, histJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlShardPutKV, histKey, histJSON, nowNs); err != nil {
 				return err
 			}
 		}
@@ -2035,38 +2032,29 @@ func (s *Shard) reapExpiredShardTx(
 	if reapFn == nil || limit <= 0 {
 		return nil, nil
 	}
-	var q string
-	var args []any
+	var reapStmt *sql.Stmt
+	if s.stmts != nil {
+		if taskQueue != "" {
+			reapStmt = s.stmts.reapQ
+		} else {
+			reapStmt = s.stmts.reapAny
+		}
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
 	if taskQueue != "" {
-		q = `SELECT q.activity_id, q.run_id, q.task_queue, kv.value
-			FROM tasks_activity_queue q
-			JOIN kv ON kv.key = 'act/' || q.namespace || '/' || q.activity_id || '/' || q.run_id
-			WHERE q.namespace = ? AND q.task_queue = ?
-			  AND q.status = '` + ActivityStatusStarted + `'
-			  AND q.lease_expires_ns > 0
-			  AND q.lease_expires_ns < ?
-			ORDER BY q.lease_expires_ns ASC
-			LIMIT ?`
-		args = []any{ns, taskQueue, nowNs, limit}
+		rows, err = queryTxStmt(ctx, tx, reapStmt, sqlShardReapQ, ns, taskQueue, nowNs, limit)
 	} else {
-		q = `SELECT q.activity_id, q.run_id, q.task_queue, kv.value
-			FROM tasks_activity_queue q
-			JOIN kv ON kv.key = 'act/' || q.namespace || '/' || q.activity_id || '/' || q.run_id
-			WHERE q.namespace = ?
-			  AND q.status = '` + ActivityStatusStarted + `'
-			  AND q.lease_expires_ns > 0
-			  AND q.lease_expires_ns < ?
-			ORDER BY q.lease_expires_ns ASC
-			LIMIT ?`
-		args = []any{ns, nowNs, limit}
+		rows, err = queryTxStmt(ctx, tx, reapStmt, sqlShardReapAny, ns, nowNs, limit)
+	}
+	if err != nil {
+		return nil, err
 	}
 	type expiredRow struct {
 		actID, runID, tq string
 		raw              []byte
-	}
-	rows, err := tx.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
 	}
 	var batch []expiredRow
 	for rows.Next() {
@@ -2146,36 +2134,22 @@ func (s *Shard) ReapExpiredActivities(
 	return events, err
 }
 
-func shardNextDueTx(ctx context.Context, tx *sql.Tx, ns, taskQueue string, nowNs int64) (int64, error) {
+func (s *Shard) nextDueTx(ctx context.Context, tx *sql.Tx, ns, taskQueue string, nowNs int64) (int64, error) {
 	var schedDue, leaseDue sql.NullInt64
-	if taskQueue != "" {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(run_at_ns) FROM tasks_activity_queue
-			 WHERE namespace = ? AND task_queue = ? AND status = '`+ActivityStatusScheduled+`' AND run_at_ns > ?`,
-			ns, taskQueue, nowNs,
-		).Scan(&schedDue); err != nil {
-			return 0, err
+	var stmt *sql.Stmt
+	if s.stmts != nil {
+		if taskQueue != "" {
+			stmt = s.stmts.nextDueQ
+		} else {
+			stmt = s.stmts.nextDueAny
 		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(lease_expires_ns) FROM tasks_activity_queue
-			 WHERE namespace = ? AND task_queue = ? AND status = '`+ActivityStatusStarted+`' AND lease_expires_ns > 0`,
-			ns, taskQueue,
-		).Scan(&leaseDue); err != nil {
+	}
+	if taskQueue != "" {
+		if err := queryRowTxStmt(ctx, tx, stmt, sqlShardNextDueQ, ns, taskQueue, nowNs, ns, taskQueue).Scan(&schedDue, &leaseDue); err != nil {
 			return 0, err
 		}
 	} else {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(run_at_ns) FROM tasks_activity_queue
-			 WHERE namespace = ? AND status = '`+ActivityStatusScheduled+`' AND run_at_ns > ?`,
-			ns, nowNs,
-		).Scan(&schedDue); err != nil {
-			return 0, err
-		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(lease_expires_ns) FROM tasks_activity_queue
-			 WHERE namespace = ? AND status = '`+ActivityStatusStarted+`' AND lease_expires_ns > 0`,
-			ns,
-		).Scan(&leaseDue); err != nil {
+		if err := queryRowTxStmt(ctx, tx, stmt, sqlShardNextDueAny, ns, nowNs, ns).Scan(&schedDue, &leaseDue); err != nil {
 			return 0, err
 		}
 	}
@@ -2187,7 +2161,7 @@ func (s *Shard) NextActivityDue(ctx context.Context, ns, taskQueue string) (next
 	err = s.runWriteTx(ctx, func(tx *sql.Tx) error {
 		nowNs = time.Now().UTC().UnixNano()
 		var nerr error
-		nextDueNs, nerr = shardNextDueTx(ctx, tx, ns, taskQueue, nowNs)
+		nextDueNs, nerr = s.nextDueTx(ctx, tx, ns, taskQueue, nowNs)
 		return nerr
 	})
 	return nextDueNs, nowNs, err
@@ -2199,15 +2173,30 @@ func (s *Shard) MutateActivity(
 	ns, activityID, runID string,
 	mutateFn ActivityMutator,
 ) ([]byte, *ActivityWakeup, error) {
-	actKey := fmt.Sprintf("act/%s/%s/%s", ns, activityID, runID)
+	actKey := "act/" + ns + "/" + activityID + "/" + runID
 	var updated []byte
 	var wakeup *ActivityWakeup
 	err := s.runWriteTx(ctx, func(tx *sql.Tx) error {
 		nowNs := time.Now().UTC().UnixNano()
 		now := time.Unix(0, nowNs).UTC()
 
-		var rawAct []byte
-		err := tx.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?`, actKey).Scan(&rawAct)
+		var selStmt, updKVStmt, putKVStmt *sql.Stmt
+		if s.stmts != nil {
+			selStmt = s.stmts.selActAndQ
+			updKVStmt = s.stmts.updKV
+			putKVStmt = s.stmts.putKV
+		}
+
+		var (
+			rawAct                                                                          []byte
+			qTQ, qStatus, qToken, qIdent                                                    sql.NullString
+			qPrio, qSched, qRunAt, qLeaseExp, qEpoch, qAttempt, qMaxAtt, qHeartbeat, qUpdAt sql.NullInt64
+		)
+		err := queryRowTxStmt(ctx, tx, selStmt, sqlShardSelActAndQ, ns, activityID, runID, actKey).Scan(
+			&rawAct,
+			&qTQ, &qStatus, &qPrio, &qSched, &qRunAt, &qLeaseExp,
+			&qEpoch, &qToken, &qIdent, &qAttempt, &qMaxAtt, &qHeartbeat, &qUpdAt,
+		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("activity not found")
 		}
@@ -2215,51 +2204,50 @@ func (s *Shard) MutateActivity(
 			return err
 		}
 
-		var qe ActivityQueueEntry
 		var qePtr *ActivityQueueEntry
-		err = tx.QueryRowContext(ctx,
-			`SELECT task_queue, status, priority, scheduled_at_ns, run_at_ns, lease_expires_ns,
-			        lease_epoch, lease_token, identity, attempt, max_attempts, heartbeat_ns, updated_at_ns
-			 FROM tasks_activity_queue
-			 WHERE namespace = ? AND activity_id = ? AND run_id = ?`,
-			ns, activityID, runID,
-		).Scan(
-			&qe.TaskQueue, &qe.Status, &qe.Priority, &qe.ScheduledAtNs, &qe.RunAtNs, &qe.LeaseExpiresNs,
-			&qe.LeaseEpoch, &qe.LeaseToken, &qe.Identity, &qe.Attempt, &qe.MaxAttempts, &qe.HeartbeatNs, &qe.UpdatedAtNs,
-		)
-		if err == nil {
-			qe.Principal = s.principal
-			qe.Namespace = ns
-			qe.ActivityID = activityID
-			qe.RunID = runID
+		if qStatus.Valid {
+			qe := ActivityQueueEntry{
+				Principal:      s.principal,
+				Namespace:      ns,
+				ActivityID:     activityID,
+				RunID:          runID,
+				TaskQueue:      qTQ.String,
+				Status:         qStatus.String,
+				Priority:       int(qPrio.Int64),
+				ScheduledAtNs:  qSched.Int64,
+				RunAtNs:        qRunAt.Int64,
+				LeaseExpiresNs: qLeaseExp.Int64,
+				LeaseEpoch:     qEpoch.Int64,
+				LeaseToken:     qToken.String,
+				Identity:       qIdent.String,
+				Attempt:        int(qAttempt.Int64),
+				MaxAttempts:    int(qMaxAtt.Int64),
+				HeartbeatNs:    qHeartbeat.Int64,
+				UpdatedAtNs:    qUpdAt.Int64,
+			}
 			qePtr = &qe
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
 		}
 
 		plan, err := mutateFn(rawAct, qePtr, now)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE kv SET value = ?, upd = ? WHERE key = ?`, plan.ActJSON, nowNs, actKey); err != nil {
+		if _, err := execTxStmt(ctx, tx, updKVStmt, sqlShardUpdKV, plan.ActJSON, nowNs, actKey); err != nil {
 			return err
 		}
 		if plan.HistKey != "" {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO kv (key, value, upd) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd`,
-				plan.HistKey, plan.HistJSON, nowNs,
-			); err != nil {
+			if _, err := execTxStmt(ctx, tx, putKVStmt, sqlShardPutKV, plan.HistKey, plan.HistJSON, nowNs); err != nil {
 				return err
 			}
 		}
 		if plan.Action == ActivityQueueDelete {
-			if err := deleteShardQueueRowTx(ctx, tx, ns, activityID, runID); err != nil {
+			if err := s.deleteQueueRow(ctx, tx, ns, activityID, runID); err != nil {
 				return err
 			}
 		} else {
 			plan.Entry.Principal = s.principal
 			plan.Entry.UpdatedAtNs = nowNs
-			if err := upsertShardQueueRowTx(ctx, tx, plan.Entry); err != nil {
+			if err := s.upsertQueueRow(ctx, tx, plan.Entry); err != nil {
 				return err
 			}
 		}
@@ -2310,7 +2298,7 @@ func (s *Shard) ReadyTenantSummary(ctx context.Context, ns, taskQueue string) (R
 			return nil
 		}
 		var err error
-		nextDueNs, err = shardNextDueTx(ctx, tx, ns, taskQueue, nowNs)
+		nextDueNs, err = s.nextDueTx(ctx, tx, ns, taskQueue, nowNs)
 		return err
 	})
 	return rt, found, nextDueNs, nowNs, err

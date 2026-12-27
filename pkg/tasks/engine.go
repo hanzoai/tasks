@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -46,6 +47,11 @@ func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
 // state transitions on the record only. This is enough for the UI to
 // be inspectable end-to-end and for higher-level callers to depend on
 // the API while the worker SDK runtime lands.
+type nsCacheKey struct {
+	principal Principal
+	ns        string
+}
+
 type engine struct {
 	store   *store
 	broker  *broker
@@ -74,6 +80,10 @@ type engine struct {
 	actNotify  *activityNotifier
 	fair       *fairTenantTracker
 	listenOnce *sync.Once
+	// knownNS caches (principal, ns) pairs verified to exist in storage.
+	// Namespaces are never hard-deleted (DeprecateNamespace is soft-delete),
+	// so existence is monotonic and safe across replicas.
+	knownNS *sync.Map
 }
 
 func newEngine(s *store) *engine {
@@ -91,6 +101,7 @@ func newEngine(s *store) *engine {
 		actNotify:  newActivityNotifier(defaultMaxActivityWaiters),
 		fair:       newFairTenantTracker(),
 		listenOnce: new(sync.Once),
+		knownNS:    new(sync.Map),
 	}
 	return en
 }
@@ -128,7 +139,7 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce}
+	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce, knownNS: e.knownNS}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
@@ -143,7 +154,9 @@ func (e *engine) emit(ev Event) {
 func newRunId() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	var dst [32]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
 }
 
 // ── namespaces ──────────────────────────────────────────────────────
@@ -181,6 +194,9 @@ func (e *engine) RegisterNamespace(ns Namespace) error {
 	ns.IsActive = ns.NamespaceInfo.State == "NAMESPACE_STATE_REGISTERED"
 	if err := e.store.put("ns/"+ns.NamespaceInfo.Name, ns); err != nil {
 		return err
+	}
+	if e.knownNS != nil {
+		e.knownNS.Store(nsCacheKey{principal: e.principal, ns: ns.NamespaceInfo.Name}, struct{}{})
 	}
 	e.emit(Event{Kind: "namespace.registered", Namespace: ns.NamespaceInfo.Name, Data: ns})
 	return nil
@@ -1024,16 +1040,79 @@ type visNot struct{ a visNode }
 
 func (n visNot) eval(wf *WorkflowExecution) bool { return !n.a.eval(wf) }
 
-type visCmp struct {
-	field string
-	op    string // = != > < >= <= IN NOT_IN BETWEEN
-	value string
-	list  []string // for IN / NOT_IN
-	low   string   // for BETWEEN
-	high  string   // for BETWEEN
+type visFieldKind uint8
+
+const (
+	visFieldSearchAttr visFieldKind = iota
+	visFieldWorkflowType
+	visFieldWorkflowId
+	visFieldRunId
+	visFieldExecutionStatus
+	visFieldStartTime
+	visFieldCloseTime
+	visFieldTaskQueue
+)
+
+func resolveVisField(f string) visFieldKind {
+	switch f {
+	case "WorkflowType":
+		return visFieldWorkflowType
+	case "WorkflowId":
+		return visFieldWorkflowId
+	case "RunId":
+		return visFieldRunId
+	case "ExecutionStatus":
+		return visFieldExecutionStatus
+	case "StartTime":
+		return visFieldStartTime
+	case "CloseTime":
+		return visFieldCloseTime
+	case "TaskQueue":
+		return visFieldTaskQueue
+	default:
+		return visFieldSearchAttr
+	}
 }
 
-func (n visCmp) eval(wf *WorkflowExecution) bool { return matchCmp(wf, n) }
+type visCmp struct {
+	field     string
+	fieldKind visFieldKind
+	op        string // = != > < >= <= IN NOT_IN BETWEEN
+	value     string
+	list      []string // for IN / NOT_IN
+	low       string   // for BETWEEN
+	high      string   // for BETWEEN
+}
+
+func makeVisCmp(field, op, value string, list []string, low, high string) visCmp {
+	fk := resolveVisField(field)
+	c := visCmp{
+		field:     field,
+		fieldKind: fk,
+		op:        op,
+		value:     value,
+		list:      list,
+		low:       low,
+		high:      high,
+	}
+	if fk == visFieldExecutionStatus {
+		if c.value != "" {
+			c.value = normalizeStatus(c.value)
+		}
+		for i := range c.list {
+			c.list[i] = normalizeStatus(c.list[i])
+		}
+		if c.low != "" {
+			c.low = normalizeStatus(c.low)
+		}
+		if c.high != "" {
+			c.high = normalizeStatus(c.high)
+		}
+	}
+	return c
+}
+
+func (n visCmp) eval(wf *WorkflowExecution) bool { return matchCmp(wf, &n) }
 
 // ── tokenizer ───────────────────────────────────────────────────────
 
@@ -1263,7 +1342,7 @@ func (p *vparser) parseComparison() (visNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			return visCmp{field: id.val, op: "IN", list: vs}, nil
+			return makeVisCmp(id.val, "IN", "", vs, "", ""), nil
 		case "NOT":
 			n2 := p.eat()
 			if n2 == nil || n2.kind != "kw" || n2.val != "IN" {
@@ -1273,7 +1352,7 @@ func (p *vparser) parseComparison() (visNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			return visCmp{field: id.val, op: "NOT_IN", list: vs}, nil
+			return makeVisCmp(id.val, "NOT_IN", "", vs, "", ""), nil
 		case "BETWEEN":
 			lo, err := p.parseValue()
 			if err != nil {
@@ -1287,7 +1366,7 @@ func (p *vparser) parseComparison() (visNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			return visCmp{field: id.val, op: "BETWEEN", low: lo, high: hi}, nil
+			return makeVisCmp(id.val, "BETWEEN", "", nil, lo, hi), nil
 		}
 		return nil, fmt.Errorf("unexpected keyword %q", op.val)
 	}
@@ -1300,7 +1379,7 @@ func (p *vparser) parseComparison() (visNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return visCmp{field: id.val, op: op.val, value: v}, nil
+		return makeVisCmp(id.val, op.val, v, nil, "", ""), nil
 	}
 	return nil, fmt.Errorf("unexpected operator %q", op.val)
 }
@@ -1343,80 +1422,82 @@ func (p *vparser) parseValueList() ([]string, error) {
 
 // ── evaluator ───────────────────────────────────────────────────────
 
-func matchCmp(wf *WorkflowExecution, c visCmp) bool {
-	got := fieldValue(wf, c.field)
-	if c.field == "ExecutionStatus" {
-		got = normalizeStatus(got)
+func matchCmp(wf *WorkflowExecution, c *visCmp) bool {
+	var got string
+	switch c.fieldKind {
+	case visFieldWorkflowType:
+		got = wf.Type.Name
+	case visFieldWorkflowId:
+		got = wf.Execution.WorkflowId
+	case visFieldRunId:
+		got = wf.Execution.RunId
+	case visFieldExecutionStatus:
+		got = normalizeStatus(wf.Status)
+	case visFieldStartTime:
+		got = wf.StartTime
+	case visFieldCloseTime:
+		got = wf.CloseTime
+	case visFieldTaskQueue:
+		got = wf.TaskQueue
+	default:
+		if v, ok := wf.SearchAttrs[c.field]; ok {
+			if s, isStr := v.(string); isStr {
+				got = s
+			} else {
+				got = fmt.Sprint(v)
+			}
+		}
 	}
 	switch c.op {
 	case "=":
-		return got == compareValue(c.field, c.value)
+		return got == c.value
 	case "!=":
-		return got != compareValue(c.field, c.value)
+		return got != c.value
 	case ">":
-		return got > compareValue(c.field, c.value)
+		return got > c.value
 	case "<":
-		return got < compareValue(c.field, c.value)
+		return got < c.value
 	case ">=":
-		return got >= compareValue(c.field, c.value)
+		return got >= c.value
 	case "<=":
-		return got <= compareValue(c.field, c.value)
+		return got <= c.value
 	case "IN":
 		for _, v := range c.list {
-			if got == compareValue(c.field, v) {
+			if got == v {
 				return true
 			}
 		}
 		return false
 	case "NOT_IN":
 		for _, v := range c.list {
-			if got == compareValue(c.field, v) {
+			if got == v {
 				return false
 			}
 		}
 		return true
 	case "BETWEEN":
-		lo := compareValue(c.field, c.low)
-		hi := compareValue(c.field, c.high)
-		return got >= lo && got <= hi
+		return got >= c.low && got <= c.high
 	}
 	return false
 }
 
-func fieldValue(wf *WorkflowExecution, f string) string {
-	switch f {
-	case "WorkflowType":
-		return wf.Type.Name
-	case "WorkflowId":
-		return wf.Execution.WorkflowId
-	case "RunId":
-		return wf.Execution.RunId
-	case "ExecutionStatus":
-		return wf.Status
-	case "StartTime":
-		return wf.StartTime
-	case "CloseTime":
-		return wf.CloseTime
-	case "TaskQueue":
-		return wf.TaskQueue
-	}
-	if v, ok := wf.SearchAttrs[f]; ok {
-		return fmt.Sprint(v)
-	}
-	return ""
-}
-
-func compareValue(field, want string) string {
-	if field == "ExecutionStatus" {
-		return normalizeStatus(want)
-	}
-	return want
-}
-
 func normalizeStatus(s string) string {
+	const prefix = "WORKFLOW_EXECUTION_STATUS_"
+	if strings.HasPrefix(s, prefix) {
+		allUpper := true
+		for i := len(prefix); i < len(s); i++ {
+			if s[i] >= 'a' && s[i] <= 'z' || s[i] >= 0x80 {
+				allUpper = false
+				break
+			}
+		}
+		if allUpper {
+			return s
+		}
+	}
 	s = strings.ToUpper(s)
-	if !strings.HasPrefix(s, "WORKFLOW_EXECUTION_STATUS_") {
-		s = "WORKFLOW_EXECUTION_STATUS_" + s
+	if !strings.HasPrefix(s, prefix) {
+		s = prefix + s
 	}
 	return s
 }
@@ -2148,6 +2229,29 @@ func anchorTime(s Schedule, fallback time.Time) time.Time {
 // the optional seconds descriptor so workflows can be sub-minute.
 var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 
+const maxCronCacheEntries = 4096
+
+var (
+	cronSchedCache     sync.Map
+	cronSchedCacheSize atomic.Int32
+)
+
+func parseCronCached(spec string) (cron.Schedule, error) {
+	if v, ok := cronSchedCache.Load(spec); ok {
+		return v.(cron.Schedule), nil
+	}
+	sched, err := cronParser.Parse(spec)
+	if err != nil {
+		return nil, err
+	}
+	if cronSchedCacheSize.Load() < maxCronCacheEntries {
+		if _, loaded := cronSchedCache.LoadOrStore(spec, sched); !loaded {
+			cronSchedCacheSize.Add(1)
+		}
+	}
+	return sched, nil
+}
+
 // nextScheduleFire computes the next fire time across all configured
 // cron strings AND interval specs, returning the earliest. (false, _)
 // means the schedule has no valid spec. An interval fires one interval
@@ -2156,7 +2260,7 @@ var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | 
 func nextScheduleFire(s Schedule, after time.Time) (time.Time, bool) {
 	var earliest time.Time
 	for _, cs := range s.Spec.CronString {
-		sched, err := cronParser.Parse(cs)
+		sched, err := parseCronCached(cs)
 		if err != nil {
 			continue
 		}

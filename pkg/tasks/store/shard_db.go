@@ -5,8 +5,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,15 +30,19 @@ import (
 // from put/del before local commit so the cluster sees the mutation
 // first.
 type Shard struct {
-	principal  Principal
-	ns         string
-	path       string
-	db         *db
-	replicator replication.Replicator
-	writeMu    sync.Mutex
-	last       atomic.Int64
-	closeOnce  sync.Once
-	closed     atomic.Bool
+	principal   Principal
+	ns          string
+	path        string
+	db          *db
+	replicator  replication.Replicator
+	writeMu     sync.Mutex
+	stmts       *shardStmts
+	pausedMu    sync.RWMutex
+	pausedKeys  map[string]struct{}
+	pausedCount atomic.Int64
+	last        atomic.Int64
+	closeOnce   sync.Once
+	closed      atomic.Bool
 }
 
 const schemaSQL = `
@@ -105,8 +111,87 @@ func openShard(tenant namespace.Namespace, dir string, p Principal, ns string) (
 		return nil, fmt.Errorf("store.openShard: backfill: %w", err)
 	}
 	s := &Shard{principal: p, ns: ns, path: path, db: conn}
+	s.loadPausedKeys()
+	s.stmts = s.prepareShardStmts()
 	s.last.Store(time.Now().UnixNano())
 	return s, nil
+}
+
+func (s *Shard) loadPausedKeys() {
+	rows, err := s.db.Query(`SELECT key, value FROM kv WHERE key >= 'tqpause/' AND key < 'tqpause0'`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var raw []byte
+		if rows.Scan(&k, &raw) != nil {
+			continue
+		}
+		var st struct {
+			Paused bool `json:"paused"`
+		}
+		if json.Unmarshal(raw, &st) == nil && st.Paused {
+			if s.pausedKeys == nil {
+				s.pausedKeys = make(map[string]struct{})
+			}
+			s.pausedKeys[k] = struct{}{}
+		}
+	}
+	if len(s.pausedKeys) > 0 {
+		s.pausedCount.Store(int64(len(s.pausedKeys)))
+	}
+}
+
+func (s *Shard) updatePauseCache(key string, value []byte, deleted bool) {
+	if !strings.HasPrefix(key, "tqpause/") {
+		return
+	}
+	s.pausedMu.Lock()
+	if deleted {
+		delete(s.pausedKeys, key)
+	} else {
+		var st struct {
+			Paused bool `json:"paused"`
+		}
+		if json.Unmarshal(value, &st) == nil && st.Paused {
+			if s.pausedKeys == nil {
+				s.pausedKeys = make(map[string]struct{})
+			}
+			s.pausedKeys[key] = struct{}{}
+		} else {
+			delete(s.pausedKeys, key)
+		}
+	}
+	s.pausedCount.Store(int64(len(s.pausedKeys)))
+	s.pausedMu.Unlock()
+}
+
+// HasPausedKey reports whether any of the non-empty tqpause keys is paused on
+// this shard using an in-memory cache kept in sync with kv writes (zero SQL).
+func (s *Shard) HasPausedKey(k1, k2, k3 string) bool {
+	if s.pausedCount.Load() == 0 {
+		return false
+	}
+	s.pausedMu.RLock()
+	defer s.pausedMu.RUnlock()
+	if k1 != "" {
+		if _, ok := s.pausedKeys[k1]; ok {
+			return true
+		}
+	}
+	if k2 != "" {
+		if _, ok := s.pausedKeys[k2]; ok {
+			return true
+		}
+	}
+	if k3 != "" {
+		if _, ok := s.pausedKeys[k3]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // touch refreshes the idle timer.
@@ -132,6 +217,7 @@ func (s *Shard) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	s.stmts.close()
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	return s.db.Close()
 }
@@ -177,7 +263,12 @@ func (s *Shard) Get(ctx context.Context, key string) ([]byte, bool, error) {
 		return nil, false, ErrClosed
 	}
 	s.touch()
-	row := s.db.QueryRowContext(ctx, "SELECT value FROM kv WHERE key=?", key)
+	var row *sql.Row
+	if s.stmts != nil && s.stmts.getKV != nil {
+		row = s.stmts.getKV.QueryRowContext(ctx, key)
+	} else {
+		row = s.db.QueryRowContext(ctx, "SELECT value FROM kv WHERE key=?", key)
+	}
 	var v []byte
 	if err := row.Scan(&v); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -349,21 +440,33 @@ func (s *Shard) applyFrame(f replication.Frame) error {
 func (s *Shard) localPut(key string, value []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec("INSERT INTO kv(key, value, upd) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd",
-		key, value, time.Now().UnixNano())
+	var err error
+	if s.stmts != nil && s.stmts.putKV != nil {
+		_, err = s.stmts.putKV.Exec(key, value, time.Now().UnixNano())
+	} else {
+		_, err = s.db.Exec("INSERT INTO kv(key, value, upd) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, upd=excluded.upd",
+			key, value, time.Now().UnixNano())
+	}
 	if err != nil {
 		return err
 	}
+	s.updatePauseCache(key, value, false)
 	return s.syncQueueForPut(key, value)
 }
 
 func (s *Shard) localDel(key string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec("DELETE FROM kv WHERE key=?", key)
+	var err error
+	if s.stmts != nil && s.stmts.delKV != nil {
+		_, err = s.stmts.delKV.Exec(key)
+	} else {
+		_, err = s.db.Exec("DELETE FROM kv WHERE key=?", key)
+	}
 	if err != nil {
 		return err
 	}
+	s.updatePauseCache(key, nil, true)
 	return s.syncQueueForDel(key)
 }
 

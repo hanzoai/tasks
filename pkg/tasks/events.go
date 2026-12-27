@@ -41,15 +41,20 @@ type Event struct {
 // publishes through tap (EmbedConfig.Relay) to the others, which deliver it to their
 // subscribers without relaying it again.
 type broker struct {
-	mu      sync.RWMutex
-	nextID  atomic.Uint64
-	subs    map[uint64]chan Event
-	bufSize int
-	tap     func(Event)
+	mu       sync.RWMutex
+	nextID   atomic.Uint64
+	subCount atomic.Int64
+	subs     map[uint64]chan Event
+	bufSize  int
+	tap      func(Event)
 }
 
 func newBroker() *broker {
 	return &broker{subs: map[uint64]chan Event{}, bufSize: 256}
+}
+
+func (b *broker) hasListeners() bool {
+	return b.subCount.Load() > 0 || b.tap != nil
 }
 
 func (b *broker) subscribe() (uint64, <-chan Event) {
@@ -57,6 +62,7 @@ func (b *broker) subscribe() (uint64, <-chan Event) {
 	ch := make(chan Event, b.bufSize)
 	b.mu.Lock()
 	b.subs[id] = ch
+	b.subCount.Add(1)
 	b.mu.Unlock()
 	return id, ch
 }
@@ -66,15 +72,21 @@ func (b *broker) unsubscribe(id uint64) {
 	if ch, ok := b.subs[id]; ok {
 		close(ch)
 		delete(b.subs, id)
+		b.subCount.Add(-1)
 	}
 	b.mu.Unlock()
 }
 
 func (b *broker) publish(e Event) {
+	if b.subCount.Load() == 0 && b.tap == nil {
+		return
+	}
 	if e.At == "" {
 		e.At = nowRFC3339()
 	}
-	b.deliver(e)
+	if b.subCount.Load() > 0 {
+		b.deliver(e)
+	}
 	if b.tap != nil {
 		b.tap(e)
 	}

@@ -86,36 +86,62 @@ func (p Principal) legs() [Depth]string { return [Depth]string{p.Org, p.Project,
 // Root reports whether p names no tenant at all.
 func (p Principal) Root() bool { return p == Principal{} }
 
+// rootPrincipalString is the canonical encoding of the zero Principal.
+const rootPrincipalString = Sentinel + "/" + Sentinel + "/" + Sentinel
+
 // String is the canonical encoding: the three legs joined by "/", each
 // unset leg written as Sentinel. It is BOTH the shard's directory
 // (relative to the store root) and the routing key carried on a
 // replication frame — one encoding, so a frame always lands in the
 // directory its principal names.
 func (p Principal) String() string {
-	legs := p.legs()
-	out := make([]string, Depth)
-	for i, leg := range legs {
-		if leg == "" {
-			out[i] = Sentinel
-			continue
-		}
-		out[i] = leg
+	if p.Org == "" && p.Project == "" && p.User == "" {
+		return rootPrincipalString
 	}
-	return strings.Join(out, "/")
+	o := p.Org
+	if o == "" {
+		o = Sentinel
+	}
+	pr := p.Project
+	if pr == "" {
+		pr = Sentinel
+	}
+	u := p.User
+	if u == "" {
+		u = Sentinel
+	}
+	return o + "/" + pr + "/" + u
 }
 
 // ParsePrincipal is the inverse of String.
 func ParsePrincipal(s string) (Principal, error) {
-	legs := strings.Split(s, "/")
-	if len(legs) != Depth {
+	if s == rootPrincipalString {
+		return Principal{}, nil
+	}
+	i := strings.IndexByte(s, '/')
+	if i < 0 {
 		return Principal{}, fmt.Errorf("store: principal %q must have %d legs", s, Depth)
 	}
-	for i, leg := range legs {
-		if leg == Sentinel {
-			legs[i] = ""
-		}
+	rest := s[i+1:]
+	j := strings.IndexByte(rest, '/')
+	if j < 0 {
+		return Principal{}, fmt.Errorf("store: principal %q must have %d legs", s, Depth)
 	}
-	p := Principal{Org: legs[0], Project: legs[1], User: legs[2]}
+	third := rest[j+1:]
+	if strings.IndexByte(third, '/') >= 0 {
+		return Principal{}, fmt.Errorf("store: principal %q must have %d legs", s, Depth)
+	}
+	o, pr, u := s[:i], rest[:j], third
+	if o == Sentinel {
+		o = ""
+	}
+	if pr == Sentinel {
+		pr = ""
+	}
+	if u == Sentinel {
+		u = ""
+	}
+	p := Principal{Org: o, Project: pr, User: u}
 	if err := p.Valid(); err != nil {
 		return Principal{}, err
 	}

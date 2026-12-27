@@ -47,6 +47,7 @@ type backend interface {
 	reapExpiredActivitiesGlobal(ctx context.Context, limit int, reapFn storepkg.ActivityReapMutator) ([]storepkg.ActivityReapedEvent, error)
 	nextActivityDue(ctx context.Context, p Principal, ns, taskQueue string) (nextDueNs, nowNs int64, err error)
 	readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error)
+	hasPausedKey(ctx context.Context, p Principal, ns, k1, k2, k3 string) bool
 	close() error
 }
 
@@ -382,6 +383,14 @@ func (f files) readyTenants(ctx context.Context, ns, taskQueue string) ([]storep
 	return out, bestDue, lastNow, nil
 }
 
+func (f files) hasPausedKey(ctx context.Context, p Principal, ns, k1, k2, k3 string) bool {
+	sh, err := f.mgr.Get(ctx, p, ns)
+	if err != nil {
+		return false
+	}
+	return sh.HasPausedKey(k1, k2, k3)
+}
+
 func (f files) close() error { return f.mgr.Close() }
 
 // shared is the backend of a database several replicas open at once.
@@ -441,6 +450,10 @@ func (d shared) nextActivityDue(ctx context.Context, p Principal, ns, taskQueue 
 
 func (d shared) readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error) {
 	return d.sh.ReadyTenants(ctx, ns, taskQueue)
+}
+
+func (d shared) hasPausedKey(ctx context.Context, p Principal, _ string, k1, k2, k3 string) bool {
+	return d.sh.HasPausedKey(ctx, p, k1, k2, k3)
 }
 
 func (d shared) close() error { return d.sh.Close() }

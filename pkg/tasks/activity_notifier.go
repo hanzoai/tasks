@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
@@ -30,15 +31,71 @@ type activityWaitKey struct {
 }
 
 type activityWaiter struct {
-	key activityWaitKey
-	ch  chan struct{}
+	key     activityWaitKey
+	ch      chan struct{}
+	prev    *activityWaiter
+	next    *activityWaiter
+	inList  bool
+	cascade atomic.Bool
+}
+
+var activityWaiterPool = sync.Pool{
+	New: func() any {
+		return &activityWaiter{ch: make(chan struct{}, 1)}
+	},
 }
 
 type activityWaitBucket struct {
-	waiters  []*activityWaiter
+	head     *activityWaiter
+	tail     *activityWaiter
+	count    int
 	dueAt    time.Time
 	dueTimer *time.Timer
 	dueGen   uint64
+}
+
+func (b *activityWaitBucket) pushBack(w *activityWaiter) {
+	w.prev = b.tail
+	w.next = nil
+	if b.tail != nil {
+		b.tail.next = w
+	} else {
+		b.head = w
+	}
+	b.tail = w
+	w.inList = true
+	b.count++
+}
+
+func (b *activityWaitBucket) remove(w *activityWaiter) {
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		b.head = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		b.tail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.inList = false
+	b.count--
+}
+
+func (b *activityWaitBucket) rotateFrontToBack() *activityWaiter {
+	w := b.head
+	if w == nil || w.next == nil {
+		return w
+	}
+	b.head = w.next
+	b.head.prev = nil
+	w.next = nil
+	w.prev = b.tail
+	b.tail.next = w
+	b.tail = w
+	return w
 }
 
 // activityNotifier provides targeted, FIFO-fair, zero-thundering-herd wakeups
@@ -47,6 +104,7 @@ type activityNotifier struct {
 	mu         sync.Mutex
 	buckets    map[activityWaitKey]*activityWaitBucket
 	total      int
+	totalCount atomic.Int64
 	maxWaiters int
 	closed     bool
 }
@@ -93,42 +151,38 @@ func (n *activityNotifier) Register(principal, ns, taskQueue string) (*activityW
 		b = &activityWaitBucket{}
 		n.buckets[key] = b
 	}
-	w := &activityWaiter{
-		key: key,
-		ch:  make(chan struct{}, 1),
-	}
-	b.waiters = append(b.waiters, w)
+	w := activityWaiterPool.Get().(*activityWaiter)
+	w.key = key
+	w.cascade.Store(false)
+	b.pushBack(w)
 	n.total++
+	n.totalCount.Store(int64(n.total))
 	return w, nil
 }
 
-// Unregister removes w from its bucket. If w still holds an unconsumed wakeup
-// signal (e.g. canceled or exited right as a signal arrived), that signal is
-// forwarded to the next waiter so zero wakeups are ever lost.
+// Unregister removes w from its bucket in O(1). If w still holds an unconsumed
+// wakeup signal (e.g. canceled or exited right as a signal arrived), that
+// signal is forwarded to the next waiter so zero wakeups are ever lost.
 func (n *activityNotifier) Unregister(w *activityWaiter) {
 	if w == nil {
 		return
 	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	if !w.inList {
+		n.mu.Unlock()
+		return
+	}
 	b := n.buckets[w.key]
 	if b == nil {
+		w.inList = false
+		w.prev = nil
+		w.next = nil
+		n.mu.Unlock()
 		return
 	}
-	removed := false
-	for i, cur := range b.waiters {
-		if cur == w {
-			copy(b.waiters[i:], b.waiters[i+1:])
-			b.waiters[len(b.waiters)-1] = nil
-			b.waiters = b.waiters[:len(b.waiters)-1]
-			n.total--
-			removed = true
-			break
-		}
-	}
-	if !removed {
-		return
-	}
+	b.remove(w)
+	n.total--
+	n.totalCount.Store(int64(n.total))
 	// Forward any unconsumed wakeup token so cancellation never drops a notification.
 	hasToken := false
 	select {
@@ -136,24 +190,26 @@ func (n *activityNotifier) Unregister(w *activityWaiter) {
 		hasToken = true
 	default:
 	}
-	if len(b.waiters) == 0 {
+	casc := w.cascade.Swap(false)
+	if b.count == 0 {
 		if b.dueTimer != nil {
 			b.dueTimer.Stop()
 			b.dueTimer = nil
 		}
 		delete(n.buckets, w.key)
-		return
+	} else if hasToken {
+		n.wakeBucketLocked(b, 1, casc)
 	}
-	if hasToken {
-		n.wakeBucketLocked(b, 1)
-	}
+	w.key = activityWaitKey{}
+	n.mu.Unlock()
+	activityWaiterPool.Put(w)
 }
 
 // ScheduleDue arms a single shared timer on the (principal, ns, taskQueue)
 // bucket to wake one waiter after d. If an earlier timer is already armed, it
 // is kept.
 func (n *activityNotifier) ScheduleDue(principal, ns, taskQueue string, d time.Duration) {
-	if d <= 0 {
+	if d <= 0 || n.totalCount.Load() == 0 {
 		return
 	}
 	due := time.Now().Add(d)
@@ -168,6 +224,21 @@ func (n *activityNotifier) ScheduleDue(principal, ns, taskQueue string, d time.D
 	}
 }
 
+// ScheduleDueClaim arms shared lease-expiry timers on all matching waiter
+// buckets for a newly claimed activity under a single lock acquisition.
+func (n *activityNotifier) ScheduleDueClaim(principal, ns, taskQueue string, ttl time.Duration) {
+	if ttl <= 0 || n.totalCount.Load() == 0 {
+		return
+	}
+	due := time.Now().Add(ttl)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || n.total == 0 {
+		return
+	}
+	n.armDueForTargetsLocked(principal, ns, taskQueue, due, ttl)
+}
+
 // HandleWakeup processes an in-process or Postgres LISTEN/NOTIFY wakeup hint.
 func (n *activityNotifier) HandleWakeup(w storepkg.ActivityWakeup) {
 	n.mu.Lock()
@@ -179,7 +250,7 @@ func (n *activityNotifier) HandleWakeup(w storepkg.ActivityWakeup) {
 		// Reconnect recovery: wake 1 waiter per active bucket; if multiple items
 		// exist, cascade wakeup drains the rest without a 1000-worker stampede.
 		for _, b := range n.buckets {
-			n.wakeBucketLocked(b, 1)
+			n.wakeBucketLocked(b, 1, true)
 		}
 		return
 	}
@@ -199,24 +270,24 @@ func (n *activityNotifier) HandleWakeup(w storepkg.ActivityWakeup) {
 	// 1. Specific (principal, ns, taskQueue) waiters.
 	if w.TaskQueue != "" {
 		if b := n.buckets[activityWaitKey{principal: w.Principal, ns: w.Namespace, taskQueue: w.TaskQueue}]; b != nil {
-			rem -= n.wakeBucketLocked(b, rem)
+			rem -= n.wakeBucketLocked(b, rem, w.Cascade)
 		}
 	}
 	// 2. Wildcard-queue (principal, ns, "") waiters.
 	if rem > 0 {
 		if b := n.buckets[activityWaitKey{principal: w.Principal, ns: w.Namespace, taskQueue: ""}]; b != nil {
-			rem -= n.wakeBucketLocked(b, rem)
+			rem -= n.wakeBucketLocked(b, rem, w.Cascade)
 		}
 	}
 	// 3. Cross-tenant fair waiters on (ns, taskQueue) or (ns, "").
 	if rem > 0 && w.TaskQueue != "" {
 		if b := n.buckets[activityWaitKey{principal: fairPrincipalKey, ns: w.Namespace, taskQueue: w.TaskQueue}]; b != nil {
-			rem -= n.wakeBucketLocked(b, rem)
+			rem -= n.wakeBucketLocked(b, rem, w.Cascade)
 		}
 	}
 	if rem > 0 {
 		if b := n.buckets[activityWaitKey{principal: fairPrincipalKey, ns: w.Namespace, taskQueue: ""}]; b != nil {
-			n.wakeBucketLocked(b, rem)
+			n.wakeBucketLocked(b, rem, w.Cascade)
 		}
 	}
 }
@@ -231,22 +302,23 @@ func (n *activityNotifier) CascadeWake(principal, ns, taskQueue string) {
 		return
 	}
 	if b := n.buckets[activityWaitKey{principal: principal, ns: ns, taskQueue: taskQueue}]; b != nil {
-		n.wakeBucketLocked(b, 1)
+		n.wakeBucketLocked(b, 1, true)
 	}
 }
 
 func (n *activityNotifier) armDueForTargetsLocked(principal, ns, taskQueue string, due time.Time, d time.Duration) {
-	keys := []activityWaitKey{
+	keys := [4]activityWaitKey{
 		{principal: principal, ns: ns, taskQueue: ""},
 		{principal: fairPrincipalKey, ns: ns, taskQueue: ""},
 	}
+	numKeys := 2
 	if taskQueue != "" {
-		keys = append(keys,
-			activityWaitKey{principal: principal, ns: ns, taskQueue: taskQueue},
-			activityWaitKey{principal: fairPrincipalKey, ns: ns, taskQueue: taskQueue},
-		)
+		keys[2] = activityWaitKey{principal: principal, ns: ns, taskQueue: taskQueue}
+		keys[3] = activityWaitKey{principal: fairPrincipalKey, ns: ns, taskQueue: taskQueue}
+		numKeys = 4
 	}
-	for _, k := range keys {
+	for i := 0; i < numKeys; i++ {
+		k := keys[i]
 		if b := n.buckets[k]; b != nil {
 			n.armDueLocked(k, b, due, d)
 		}
@@ -254,7 +326,7 @@ func (n *activityNotifier) armDueForTargetsLocked(principal, ns, taskQueue strin
 }
 
 func (n *activityNotifier) armDueLocked(key activityWaitKey, b *activityWaitBucket, due time.Time, d time.Duration) {
-	if len(b.waiters) == 0 {
+	if b.count == 0 {
 		return
 	}
 	if b.dueTimer != nil && !b.dueAt.IsZero() && !due.Before(b.dueAt) {
@@ -283,31 +355,36 @@ func (n *activityNotifier) onDueTimer(key activityWaitKey, gen uint64) {
 	}
 	b.dueTimer = nil
 	b.dueAt = time.Time{}
-	n.wakeBucketLocked(b, 1)
+	n.wakeBucketLocked(b, 1, true)
 }
 
-// wakeBucketLocked signals up to count waiters in FIFO order, rotating signaled
-// waiters to the back for fairness. Returns the number of waiters newly signaled.
-func (n *activityNotifier) wakeBucketLocked(b *activityWaitBucket, count int) int {
-	if count <= 0 || len(b.waiters) == 0 {
+// wakeBucketLocked signals up to count waiters in O(count) FIFO order,
+// rotating signaled waiters to the back for fairness. Returns the number of
+// waiters newly signaled.
+func (n *activityNotifier) wakeBucketLocked(b *activityWaitBucket, count int, cascade bool) int {
+	if count <= 0 || b.count == 0 {
 		return 0
 	}
 	woken := 0
-	limit := len(b.waiters)
-	// Scan at most len(waiters) entries so we never spin if all are already signaled.
-	checked := 0
-	for checked < limit && woken < count {
-		w := b.waiters[0]
-		// Rotate front to back for strict FIFO fairness.
-		copy(b.waiters, b.waiters[1:])
-		b.waiters[len(b.waiters)-1] = w
-		checked++
+	limit := b.count
+	// Scan at most b.count entries so we never spin if all are already signaled.
+	for checked := 0; checked < limit && woken < count; checked++ {
+		w := b.rotateFrontToBack()
+		if cascade {
+			w.cascade.Store(true)
+		}
 		select {
 		case w.ch <- struct{}{}:
 			woken++
 		default:
 			// Already has a pending wakeup signal.
 		}
+	}
+	// If wakeups coalesced because all waiters were already signaled, mark the
+	// head waiter to cascade on claim so coalesced items drain immediately even
+	// for non-looping workers.
+	if woken < count && b.head != nil {
+		b.head.cascade.Store(true)
 	}
 	return woken
 }
@@ -325,15 +402,24 @@ func (n *activityNotifier) Close() {
 			b.dueTimer.Stop()
 			b.dueTimer = nil
 		}
-		for _, w := range b.waiters {
+		for w := b.head; w != nil; {
+			next := w.next
+			w.prev = nil
+			w.next = nil
+			w.inList = false
 			select {
 			case w.ch <- struct{}{}:
 			default:
 			}
+			w = next
 		}
+		b.head = nil
+		b.tail = nil
+		b.count = 0
 		delete(n.buckets, k)
 	}
 	n.total = 0
+	n.totalCount.Store(0)
 	n.mu.Unlock()
 }
 

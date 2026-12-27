@@ -13,24 +13,34 @@ import (
 )
 
 func tqPauseKey(ns, taskQueue string) string {
-	return fmt.Sprintf("tqpause/%s/%s", ns, taskQueue)
+	return "tqpause/" + ns + "/" + taskQueue
 }
 
 func tqPausePrefix(ns string) string {
-	return fmt.Sprintf("tqpause/%s/", ns)
+	return "tqpause/" + ns + "/"
+}
+
+func asciiLowerTrim(s string) string {
+	s = strings.TrimSpace(s)
+	for i := 0; i < len(s); i++ {
+		if (s[i] >= 'A' && s[i] <= 'Z') || s[i] >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 // workerNodeFromQueue extracts a worker node id from GPU task queue conventions:
 // "gpu:<node>" or "queue:<node>.p1..p4" -> "<node>".
 func workerNodeFromQueue(taskQueue string) string {
 	if node, ok := strings.CutPrefix(taskQueue, "gpu:"); ok && node != "" {
-		return strings.ToLower(node)
+		return asciiLowerTrim(node)
 	}
 	if rest, ok := strings.CutPrefix(taskQueue, "queue:"); ok && rest != "" {
 		if dot := strings.LastIndex(rest, ".p"); dot > 0 {
-			return strings.ToLower(rest[:dot])
+			return asciiLowerTrim(rest[:dot])
 		}
-		return strings.ToLower(rest)
+		return asciiLowerTrim(rest)
 	}
 	return ""
 }
@@ -41,24 +51,23 @@ func workerNodeFromQueue(taskQueue string) string {
 // claims made by identity=<node> on shared lanes).
 func (e *engine) isTaskQueuePaused(ns, taskQueue, identity string) bool {
 	ns = normalizeNamespace(ns)
-	check := func(q string) bool {
-		if q == "" {
-			return false
+	var k1, k2, k3 string
+	if taskQueue != "" {
+		k1 = tqPauseKey(ns, taskQueue)
+	}
+	if node := workerNodeFromQueue(taskQueue); node != "" {
+		k2 = tqPauseKey(ns, "worker:"+node)
+	}
+	if id := asciiLowerTrim(identity); id != "" {
+		k := tqPauseKey(ns, "worker:"+id)
+		if k != k2 {
+			k3 = k
 		}
-		var st TaskQueuePause
-		ok, err := e.store.get(tqPauseKey(ns, q), &st)
-		return err == nil && ok && st.Paused
 	}
-	if check(taskQueue) {
-		return true
+	if k1 == "" && k2 == "" && k3 == "" {
+		return false
 	}
-	if node := workerNodeFromQueue(taskQueue); node != "" && check("worker:"+node) {
-		return true
-	}
-	if id := strings.ToLower(strings.TrimSpace(identity)); id != "" && check("worker:"+id) {
-		return true
-	}
-	return false
+	return e.store.be.hasPausedKey(context.Background(), e.principal, ns, k1, k2, k3)
 }
 
 // IsTaskQueuePaused checks whether taskQueue in ns is paused.
@@ -99,6 +108,7 @@ func (e *engine) PauseTaskQueue(ns, taskQueue string, paused bool, reason, ident
 			Namespace: ns,
 			TaskQueue: q,
 			Count:     1,
+			Cascade:   true,
 		})
 	}
 	if node, ok := strings.CutPrefix(taskQueue, "worker:"); ok && node != "" {
@@ -132,7 +142,8 @@ func (e *engine) ListPausedTaskQueues(ns string) ([]TaskQueuePause, error) {
 func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority int, taskQueue, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
 	taskQueue = strings.TrimSpace(taskQueue)
-	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -160,7 +171,7 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 				"identity":    identity,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -200,6 +211,7 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 				Count:     1,
 			}
 		}
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -210,10 +222,6 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 		}, nil
 	})
 	if err != nil {
-		return nil, err
-	}
-	var out StandaloneActivity
-	if err := json.Unmarshal(updated, &out); err != nil {
 		return nil, err
 	}
 	e.emit(Event{Kind: "activity.priority_updated", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
@@ -229,7 +237,8 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 // resources cleanly for other agents.
 func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
-	updated, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -256,7 +265,7 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 				"identity":       identity,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -264,6 +273,7 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
+		out = a
 		// Paused rows leave the active claim index; ResumeActivity re-inserts them.
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
@@ -275,10 +285,6 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 	if err != nil {
 		return nil, err
 	}
-	var out StandaloneActivity
-	if err := json.Unmarshal(updated, &out); err != nil {
-		return nil, err
-	}
 	e.emit(Event{Kind: "activity.paused", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
 	return &out, nil
 }
@@ -286,7 +292,8 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 // ResumeActivity returns a PAUSED activity to SCHEDULED and wakes waiting claimers.
 func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
-	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -316,7 +323,7 @@ func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) 
 				"identity": identity,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -329,6 +336,7 @@ func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) 
 			schedNs = q.ScheduledAtNs
 		}
 		entry := activityEntryFromDoc(e.principal, ns, &a, schedNs, nowNs, 0, nowNs)
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -346,10 +354,6 @@ func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) 
 	if err != nil {
 		return nil, err
 	}
-	var out StandaloneActivity
-	if err := json.Unmarshal(updated, &out); err != nil {
-		return nil, err
-	}
 	e.emit(Event{Kind: "activity.resumed", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
 	if wakeup != nil {
 		e.actNotify.HandleWakeup(*wakeup)
@@ -361,7 +365,8 @@ func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) 
 // preserving its priority, taskQueue, and input.
 func (e *engine) RetryActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
-	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, _ *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, _ *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -398,7 +403,7 @@ func (e *engine) RetryActivity(ns, activityID, runID, reason, identity string) (
 				"identity":       identity,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -407,6 +412,7 @@ func (e *engine) RetryActivity(ns, activityID, runID, reason, identity string) (
 			return storepkg.ActivityMutationPlan{}, err
 		}
 		entry := activityEntryFromDoc(e.principal, ns, &a, nowNs, nowNs, 0, nowNs)
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -422,10 +428,6 @@ func (e *engine) RetryActivity(ns, activityID, runID, reason, identity string) (
 		}, nil
 	})
 	if err != nil {
-		return nil, err
-	}
-	var out StandaloneActivity
-	if err := json.Unmarshal(updated, &out); err != nil {
 		return nil, err
 	}
 	e.emit(Event{Kind: "activity.retried", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})

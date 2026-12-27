@@ -8,9 +8,31 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
+	"unsafe"
 
 	"lux.network/zap"
 )
+
+// setStringBytes copies s directly into obj's ZAP buffer without allocating a
+// temporary []byte(s). Safe because zap.ObjectBuilder.SetBytes only reads v
+// via copy and never mutates or retains it.
+func setStringBytes(obj zap.ObjectBuilder, offset int, s string) {
+	if len(s) == 0 {
+		obj.SetBytes(offset, nil)
+		return
+	}
+	obj.SetBytes(offset, unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
+const maxPooledCmdBuf = 64 << 10
+
+var cmdPayloadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 512)
+		return &buf
+	},
+}
 
 // Low-byte ZAP header flags. lux.network/zap routes handlers exclusively on
 // the high byte (`msg.Flags() >> 8`), leaving the low byte for wire-format
@@ -137,12 +159,12 @@ func DecodeEnvelopeAuthToken(msg *zap.Message) string {
 // EncodeEnvelopeWithAuth wraps body in the ZAP envelope with an optional
 // binary auth token stored at EnvelopeAuthToken (no JSON mutation).
 func EncodeEnvelopeWithAuth(opcode uint16, body []byte, authToken string) ([]byte, error) {
-	b := zap.NewBuilder(len(body) + len(authToken) + EnvelopeObjectSize + 32)
+	b := zap.NewBuilder(zap.HeaderSize + EnvelopeObjectSize + len(body) + len(authToken) + 16)
 	obj := b.StartObject(EnvelopeObjectSize)
 	obj.SetBytes(EnvelopeBody, body)
 	flags := opcode << 8
 	if authToken != "" {
-		obj.SetBytes(EnvelopeAuthToken, []byte(authToken))
+		setStringBytes(obj, EnvelopeAuthToken, authToken)
 		flags |= FlagEnvelopeAuth
 	}
 	obj.FinishAsRoot()
@@ -165,19 +187,19 @@ type SubscribeTasksWire struct {
 
 // EncodeSubscribeTasksRequest encodes a native binary ZAP subscribe frame.
 func EncodeSubscribeTasksRequest(opcode uint16, req SubscribeTasksWire) []byte {
-	sz := SubscribeReqObjectSize + len(req.Namespace) + len(req.TaskQueue) +
+	sz := zap.HeaderSize + SubscribeReqObjectSize + len(req.Namespace) + len(req.TaskQueue) +
 		len(req.Identity) + len(req.WorkerBuildID) + len(req.AuthToken) +
-		len(req.SDKName) + len(req.SDKVersion) + 64
+		len(req.SDKName) + len(req.SDKVersion) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(SubscribeReqObjectSize)
-	obj.SetBytes(FieldNamespace, []byte(req.Namespace))
-	obj.SetBytes(FieldTaskQueueName, []byte(req.TaskQueue))
+	setStringBytes(obj, FieldNamespace, req.Namespace)
+	setStringBytes(obj, FieldTaskQueueName, req.TaskQueue)
 	obj.SetInt8(FieldTaskQueueKind, req.TaskQueueKind)
-	obj.SetBytes(FieldIdentity, []byte(req.Identity))
-	obj.SetBytes(FieldWorkerBuildID, []byte(req.WorkerBuildID))
-	obj.SetBytes(FieldSubscribeAuthToken, []byte(req.AuthToken))
-	obj.SetBytes(FieldSubscribeSDKName, []byte(req.SDKName))
-	obj.SetBytes(FieldSubscribeSDKVersion, []byte(req.SDKVersion))
+	setStringBytes(obj, FieldIdentity, req.Identity)
+	setStringBytes(obj, FieldWorkerBuildID, req.WorkerBuildID)
+	setStringBytes(obj, FieldSubscribeAuthToken, req.AuthToken)
+	setStringBytes(obj, FieldSubscribeSDKName, req.SDKName)
+	setStringBytes(obj, FieldSubscribeSDKVersion, req.SDKVersion)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((opcode << 8) | FlagNativeBinary)
 }
@@ -202,14 +224,14 @@ func DecodeSubscribeTasksRequest(msg *zap.Message) (SubscribeTasksWire, error) {
 
 // EncodeSubscribeTasksResponse builds a native binary ZAP subscribe response.
 func EncodeSubscribeTasksResponse(subID string, status uint32, errMsg string) (*zap.Message, error) {
-	b := zap.NewBuilder(SubscribeRespObjectSize + len(subID) + len(errMsg) + 32)
+	b := zap.NewBuilder(zap.HeaderSize + SubscribeRespObjectSize + len(subID) + len(errMsg) + 16)
 	obj := b.StartObject(SubscribeRespObjectSize)
 	obj.SetUint32(EnvelopeStatus, status)
 	if errMsg != "" {
-		obj.SetBytes(EnvelopeError, []byte(errMsg))
+		setStringBytes(obj, EnvelopeError, errMsg)
 	}
 	if subID != "" {
-		obj.SetBytes(FieldRespSubID, []byte(subID))
+		setStringBytes(obj, FieldRespSubID, subID)
 	}
 	obj.FinishAsRoot()
 	return zap.Parse(b.FinishWithFlags(FlagNativeBinary))
@@ -245,10 +267,10 @@ func DecodeSubscribeTasksResponse(frame []byte) (string, error) {
 
 // EncodeUnsubscribeTasksRequest encodes a native binary ZAP unsubscribe frame.
 func EncodeUnsubscribeTasksRequest(subID, authToken string) []byte {
-	b := zap.NewBuilder(UnsubReqObjectSize + len(subID) + len(authToken) + 32)
+	b := zap.NewBuilder(zap.HeaderSize + UnsubReqObjectSize + len(subID) + len(authToken) + 16)
 	obj := b.StartObject(UnsubReqObjectSize)
-	obj.SetBytes(FieldUnsubID, []byte(subID))
-	obj.SetBytes(FieldUnsubAuthToken, []byte(authToken))
+	setStringBytes(obj, FieldUnsubID, subID)
+	setStringBytes(obj, FieldUnsubAuthToken, authToken)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((OpcodeUnsubscribeTasks << 8) | FlagNativeBinary)
 }
@@ -267,14 +289,14 @@ func DecodeUnsubscribeTasksRequest(msg *zap.Message) (subID, authToken string, e
 // EncodeWorkflowTaskDelivery encodes a WorkflowTask as a native binary ZAP
 // frame (zero JSON, raw history bytes without string escaping).
 func EncodeWorkflowTaskDelivery(t *WorkflowTask) []byte {
-	sz := WorkflowTaskObjectSize + len(t.TaskToken) + len(t.WorkflowID) +
-		len(t.RunID) + len(t.WorkflowTypeName) + len(t.History) + len(t.NextPageToken) + 64
+	sz := zap.HeaderSize + WorkflowTaskObjectSize + len(t.TaskToken) + len(t.WorkflowID) +
+		len(t.RunID) + len(t.WorkflowTypeName) + len(t.History) + len(t.NextPageToken) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(WorkflowTaskObjectSize)
 	obj.SetBytes(FieldTaskToken, t.TaskToken)
-	obj.SetBytes(FieldWorkflowID, []byte(t.WorkflowID))
-	obj.SetBytes(FieldRunID, []byte(t.RunID))
-	obj.SetBytes(FieldWorkflowTypeName, []byte(t.WorkflowTypeName))
+	setStringBytes(obj, FieldWorkflowID, t.WorkflowID)
+	setStringBytes(obj, FieldRunID, t.RunID)
+	setStringBytes(obj, FieldWorkflowTypeName, t.WorkflowTypeName)
 	obj.SetBytes(FieldHistoryBytes, t.History)
 	obj.SetBytes(FieldNextPageToken, t.NextPageToken)
 	obj.FinishAsRoot()
@@ -308,19 +330,19 @@ func DecodeWorkflowTaskDelivery(frame []byte) (*WorkflowTask, error) {
 // EncodeActivityTaskDelivery encodes an ActivityTask as a native binary ZAP
 // frame (zero JSON, raw input bytes without string escaping).
 func EncodeActivityTaskDelivery(t *ActivityTask) []byte {
-	sz := ActivityTaskObjectSize + len(t.TaskToken) + len(t.ActivityID) +
-		len(t.ActivityTypeName) + len(t.Input) + len(t.WorkflowID) + len(t.RunID) + 64
+	sz := zap.HeaderSize + ActivityTaskObjectSize + len(t.TaskToken) + len(t.ActivityID) +
+		len(t.ActivityTypeName) + len(t.Input) + len(t.WorkflowID) + len(t.RunID) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(ActivityTaskObjectSize)
 	obj.SetBytes(FieldTaskToken, t.TaskToken)
-	obj.SetBytes(FieldActivityID, []byte(t.ActivityID))
-	obj.SetBytes(FieldActivityTypeName, []byte(t.ActivityTypeName))
+	setStringBytes(obj, FieldActivityID, t.ActivityID)
+	setStringBytes(obj, FieldActivityTypeName, t.ActivityTypeName)
 	obj.SetBytes(FieldInputBytes, t.Input)
 	obj.SetInt64(FieldScheduledTimeMs, t.ScheduledTimeMs)
 	obj.SetInt64(FieldStartToCloseTimeoutMs, t.StartToCloseTimeoutMs)
 	obj.SetInt64(FieldHeartbeatTimeoutMs, t.HeartbeatTimeoutMs)
-	obj.SetBytes(FieldActivityWorkflowID, []byte(t.WorkflowID))
-	obj.SetBytes(FieldActivityRunID, []byte(t.RunID))
+	setStringBytes(obj, FieldActivityWorkflowID, t.WorkflowID)
+	setStringBytes(obj, FieldActivityRunID, t.RunID)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((OpcodeDeliverActivityTask << 8) | FlagNativeBinary)
 }
@@ -363,15 +385,15 @@ type CancelRequestDelivery struct {
 
 // EncodeCancelRequestDelivery encodes a cancel request push as native binary ZAP.
 func EncodeCancelRequestDelivery(opcode uint16, c CancelRequestDelivery) []byte {
-	sz := CancelReqObjectSize + len(c.Namespace) + len(c.WorkflowID) +
-		len(c.RunID) + len(c.Reason) + len(c.Identity) + 64
+	sz := zap.HeaderSize + CancelReqObjectSize + len(c.Namespace) + len(c.WorkflowID) +
+		len(c.RunID) + len(c.Reason) + len(c.Identity) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(CancelReqObjectSize)
-	obj.SetBytes(FieldCancelNamespace, []byte(c.Namespace))
-	obj.SetBytes(FieldCancelWorkflowID, []byte(c.WorkflowID))
-	obj.SetBytes(FieldCancelRunID, []byte(c.RunID))
-	obj.SetBytes(FieldCancelReason, []byte(c.Reason))
-	obj.SetBytes(FieldCancelIdentity, []byte(c.Identity))
+	setStringBytes(obj, FieldCancelNamespace, c.Namespace)
+	setStringBytes(obj, FieldCancelWorkflowID, c.WorkflowID)
+	setStringBytes(obj, FieldCancelRunID, c.RunID)
+	setStringBytes(obj, FieldCancelReason, c.Reason)
+	setStringBytes(obj, FieldCancelIdentity, c.Identity)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((opcode << 8) | FlagNativeBinary)
 }
@@ -407,15 +429,15 @@ type QueryDelivery struct {
 
 // EncodeQueryDelivery encodes a query push as native binary ZAP (raw Args bytes).
 func EncodeQueryDelivery(opcode uint16, q QueryDelivery) []byte {
-	sz := QueryDelivObjectSize + len(q.Token) + len(q.Namespace) +
-		len(q.WorkflowID) + len(q.RunID) + len(q.QueryType) + len(q.Args) + 64
+	sz := zap.HeaderSize + QueryDelivObjectSize + len(q.Token) + len(q.Namespace) +
+		len(q.WorkflowID) + len(q.RunID) + len(q.QueryType) + len(q.Args) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(QueryDelivObjectSize)
-	obj.SetBytes(FieldQueryToken, []byte(q.Token))
-	obj.SetBytes(FieldQueryNamespace, []byte(q.Namespace))
-	obj.SetBytes(FieldQueryWorkflowID, []byte(q.WorkflowID))
-	obj.SetBytes(FieldQueryRunID, []byte(q.RunID))
-	obj.SetBytes(FieldQueryType, []byte(q.QueryType))
+	setStringBytes(obj, FieldQueryToken, q.Token)
+	setStringBytes(obj, FieldQueryNamespace, q.Namespace)
+	setStringBytes(obj, FieldQueryWorkflowID, q.WorkflowID)
+	setStringBytes(obj, FieldQueryRunID, q.RunID)
+	setStringBytes(obj, FieldQueryType, q.QueryType)
 	obj.SetBytes(FieldQueryArgs, q.Args)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((opcode << 8) | FlagNativeBinary)
@@ -451,13 +473,13 @@ type RespondQueryWire struct {
 
 // EncodeRespondQueryRequest encodes a worker query response as native binary ZAP.
 func EncodeRespondQueryRequest(opcode uint16, r RespondQueryWire) []byte {
-	sz := RespondQueryObjectSize + len(r.Token) + len(r.Result) + len(r.Error) + len(r.AuthToken) + 64
+	sz := zap.HeaderSize + RespondQueryObjectSize + len(r.Token) + len(r.Result) + len(r.Error) + len(r.AuthToken) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(RespondQueryObjectSize)
-	obj.SetBytes(FieldRespondQueryToken, []byte(r.Token))
+	setStringBytes(obj, FieldRespondQueryToken, r.Token)
 	obj.SetBytes(FieldRespondQueryResult, r.Result)
-	obj.SetBytes(FieldRespondQueryError, []byte(r.Error))
-	obj.SetBytes(FieldRespondQueryAuthToken, []byte(r.AuthToken))
+	setStringBytes(obj, FieldRespondQueryError, r.Error)
+	setStringBytes(obj, FieldRespondQueryAuthToken, r.AuthToken)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((opcode << 8) | FlagNativeBinary)
 }
@@ -496,21 +518,21 @@ func EncodeStartChildWorkflowRequest(req StartChildWorkflowRequest, authToken st
 	binary.LittleEndian.PutUint64(toBytes[8:16], uint64(req.TimeoutsMs.WorkflowRunMs))
 	binary.LittleEndian.PutUint64(toBytes[16:24], uint64(req.TimeoutsMs.WorkflowTaskMs))
 
-	sz := StartChildObjectSize + len(req.Namespace) + len(req.ParentID) + len(req.ParentRunID) +
+	sz := zap.HeaderSize + StartChildObjectSize + len(req.Namespace) + len(req.ParentID) + len(req.ParentRunID) +
 		len(req.WorkflowID) + len(req.WorkflowType) + len(req.TaskQueue) +
-		len(inputBytes) + len(rpBytes) + len(toBytes) + len(authToken) + 64
+		len(inputBytes) + len(rpBytes) + len(toBytes) + len(authToken) + 16
 	b := zap.NewBuilder(sz)
 	obj := b.StartObject(StartChildObjectSize)
-	obj.SetBytes(FieldChildNamespace, []byte(req.Namespace))
-	obj.SetBytes(FieldChildParentID, []byte(req.ParentID))
-	obj.SetBytes(FieldChildParentRunID, []byte(req.ParentRunID))
-	obj.SetBytes(FieldChildWorkflowID, []byte(req.WorkflowID))
-	obj.SetBytes(FieldChildType, []byte(req.WorkflowType))
-	obj.SetBytes(FieldChildTaskQueue, []byte(req.TaskQueue))
+	setStringBytes(obj, FieldChildNamespace, req.Namespace)
+	setStringBytes(obj, FieldChildParentID, req.ParentID)
+	setStringBytes(obj, FieldChildParentRunID, req.ParentRunID)
+	setStringBytes(obj, FieldChildWorkflowID, req.WorkflowID)
+	setStringBytes(obj, FieldChildType, req.WorkflowType)
+	setStringBytes(obj, FieldChildTaskQueue, req.TaskQueue)
 	obj.SetBytes(FieldChildInput, inputBytes)
 	obj.SetBytes(FieldChildRetryPolicy, rpBytes)
 	obj.SetBytes(FieldChildTimeouts, toBytes[:])
-	obj.SetBytes(FieldChildAuthToken, []byte(authToken))
+	setStringBytes(obj, FieldChildAuthToken, authToken)
 	obj.FinishAsRoot()
 	return b.FinishWithFlags((OpcodeStartChildWorkflow << 8) | FlagNativeBinary), nil
 }
@@ -583,8 +605,8 @@ func AttachBinaryAuthToken(opcode uint16, frame []byte, authToken string) ([]byt
 		in := root.Bytes(FieldChildInput)
 		rp := root.Bytes(FieldChildRetryPolicy)
 		to := root.Bytes(FieldChildTimeouts)
-		sz := StartChildObjectSize + len(ns) + len(pid) + len(prid) + len(wfid) +
-			len(wft) + len(tq) + len(in) + len(rp) + len(to) + len(authToken) + 64
+		sz := zap.HeaderSize + StartChildObjectSize + len(ns) + len(pid) + len(prid) + len(wfid) +
+			len(wft) + len(tq) + len(in) + len(rp) + len(to) + len(authToken) + 16
 		b := zap.NewBuilder(sz)
 		obj := b.StartObject(StartChildObjectSize)
 		obj.SetBytes(FieldChildNamespace, ns)
@@ -596,7 +618,7 @@ func AttachBinaryAuthToken(opcode uint16, frame []byte, authToken string) ([]byt
 		obj.SetBytes(FieldChildInput, in)
 		obj.SetBytes(FieldChildRetryPolicy, rp)
 		obj.SetBytes(FieldChildTimeouts, to)
-		obj.SetBytes(FieldChildAuthToken, []byte(authToken))
+		setStringBytes(obj, FieldChildAuthToken, authToken)
 		obj.FinishAsRoot()
 		return b.FinishWithFlags((opcode << 8) | FlagNativeBinary), nil
 	default:
@@ -628,9 +650,11 @@ type WorkflowCommand struct {
 // EncodeCommandsBinary encodes a workflow command batch into a native binary
 // ZAP frame (version 2) — zero JSON, zero base64 for Result/Failure/Input.
 func EncodeCommandsBinary(cmds []WorkflowCommand) []byte {
-	payload := make([]byte, 0, 64+len(cmds)*64)
+	bp := cmdPayloadPool.Get().(*[]byte)
+	payload := (*bp)[:0]
 	payload = binary.LittleEndian.AppendUint32(payload, uint32(len(cmds)))
-	for _, c := range cmds {
+	for i := range cmds {
+		c := &cmds[i]
 		payload = append(payload, byte(c.Kind))
 		payload = binary.LittleEndian.AppendUint32(payload, uint32(int32(c.Seq)))
 		payload = binary.LittleEndian.AppendUint64(payload, uint64(c.StartToCloseMs))
@@ -656,12 +680,17 @@ func EncodeCommandsBinary(cmds []WorkflowCommand) []byte {
 		}
 	}
 
-	b := zap.NewBuilder(CommandsEnvelopeObjSize + len(payload) + 32)
+	b := zap.NewBuilder(zap.HeaderSize + CommandsEnvelopeObjSize + len(payload) + 16)
 	obj := b.StartObject(CommandsEnvelopeObjSize)
 	obj.SetUint8(FieldCommandsVersion, CommandsVersionBinary)
 	obj.SetBytes(FieldCommandsPayload, payload)
 	obj.FinishAsRoot()
-	return b.FinishWithFlags(FlagNativeBinary)
+	out := b.FinishWithFlags(FlagNativeBinary)
+	if cap(payload) <= maxPooledCmdBuf {
+		*bp = payload[:0]
+		cmdPayloadPool.Put(bp)
+	}
+	return out
 }
 
 // DecodeCommandsBinary decodes a native binary ZAP CommandsEnvelope frame.
@@ -683,12 +712,12 @@ func DecodeCommandsBinary(data []byte) ([]WorkflowCommand, error) {
 	}
 	count := int(binary.LittleEndian.Uint32(buf[:4]))
 	buf = buf[4:]
-	cmds := make([]WorkflowCommand, 0, count)
+	cmds := make([]WorkflowCommand, count)
 	for i := 0; i < count; i++ {
 		if len(buf) < 1+4+8+8 {
 			return nil, fmt.Errorf("commands binary: truncated header at command %d", i)
 		}
-		var c WorkflowCommand
+		c := &cmds[i]
 		c.Kind = int8(buf[0])
 		c.Seq = int(int32(binary.LittleEndian.Uint32(buf[1:5])))
 		c.StartToCloseMs = int64(binary.LittleEndian.Uint64(buf[5:13]))
@@ -736,7 +765,6 @@ func DecodeCommandsBinary(data []byte) ([]WorkflowCommand, error) {
 			}
 			c.RetryPolicy = rp
 		}
-		cmds = append(cmds, c)
 	}
 	return cmds, nil
 }
@@ -769,11 +797,18 @@ func readBytesU32(buf []byte) ([]byte, []byte, error) {
 }
 
 func readStringU32(buf []byte) (string, []byte, error) {
-	b, rest, err := readBytesU32(buf)
-	if err != nil {
-		return "", nil, err
+	if len(buf) < 4 {
+		return "", nil, errors.New("tasks binary: truncated length")
 	}
-	return string(b), rest, nil
+	n := int(binary.LittleEndian.Uint32(buf[:4]))
+	buf = buf[4:]
+	if len(buf) < n {
+		return "", nil, errors.New("tasks binary: truncated payload")
+	}
+	if n == 0 {
+		return "", buf, nil
+	}
+	return string(buf[:n]), buf[n:], nil
 }
 
 func appendRetryPolicyBinary(dst []byte, rp *RetryPolicyJSON) []byte {

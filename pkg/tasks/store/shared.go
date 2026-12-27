@@ -74,6 +74,9 @@ type Shared struct {
 	listenHealthy    atomic.Bool
 	listenHandlers   []func(ActivityWakeup)
 
+	// Prepared hot-path SQL statements (closed on Close).
+	stmts *sharedStmts
+
 	// Telemetry / testing counters.
 	actQueries    atomic.Int64
 	notifySent    atomic.Int64
@@ -97,8 +100,16 @@ func OpenShared(ctx context.Context, db *sql.DB) (*Shared, error) {
 		return nil, errors.New("store.OpenShared: a database is required")
 	}
 	isPG := postgres(db)
-	if isPG && db.Stats().MaxOpenConnections == 0 {
-		applyPoolConfig(db, DefaultPoolConfig())
+	if db.Stats().MaxOpenConnections == 0 {
+		if isPG {
+			applyPoolConfig(db, DefaultPoolConfig())
+		} else {
+			// SQLite has a single writer and per-connection statement caches;
+			// leaving MaxOpenConns unbounded lets concurrent workers open and
+			// close hundreds of connections past Go's default MaxIdleConns (2).
+			db.SetMaxOpenConns(1)
+			db.SetMaxIdleConns(1)
+		}
 	}
 	return openShared(ctx, db, isPG)
 }
@@ -153,6 +164,7 @@ func openShared(ctx context.Context, db *sql.DB, isPG bool) (*Shared, error) {
 	for attempt := 0; ; attempt++ {
 		err := s.migrate(ctx)
 		if err == nil {
+			s.stmts = s.prepareStmts(ctx)
 			return s, nil
 		}
 		if s.pg || attempt >= 25 || ctx.Err() != nil || !isSQLiteBusy(err) {
@@ -291,6 +303,7 @@ func (s *Shared) Close() error {
 			}
 		}
 	}
+	s.stmts.close()
 	return nil
 }
 
@@ -338,11 +351,16 @@ func (s *Shared) Put(ctx context.Context, p Principal, key string, value []byte)
 			return nil
 		})
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ($1, $2, $3, $4, $5)
+	var err2 error
+	if s.stmts != nil && s.stmts.putKV != nil {
+		_, err2 = s.stmts.putKV.ExecContext(ctx, kind, p.String(), key, value, time.Now().UnixNano())
+	} else {
+		_, err2 = s.db.ExecContext(ctx, `INSERT INTO tasks_kv (kind, principal, key, value, upd) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`,
-		kind, p.String(), key, value, time.Now().UnixNano())
-	if err != nil {
-		return fmt.Errorf("store.Put(%s): %w", key, err)
+			kind, p.String(), key, value, time.Now().UnixNano())
+	}
+	if err2 != nil {
+		return fmt.Errorf("store.Put(%s): %w", key, err2)
 	}
 	return nil
 }
@@ -354,8 +372,12 @@ func (s *Shared) Get(ctx context.Context, p Principal, key string) ([]byte, bool
 		return nil, false, err
 	}
 	var v []byte
-	err = s.db.QueryRowContext(ctx, `SELECT value FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
-		kind, p.String(), key).Scan(&v)
+	if s.stmts != nil && s.stmts.getKV != nil {
+		err = s.stmts.getKV.QueryRowContext(ctx, kind, p.String(), key).Scan(&v)
+	} else {
+		err = s.db.QueryRowContext(ctx, `SELECT value FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
+			kind, p.String(), key).Scan(&v)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, false, nil

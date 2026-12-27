@@ -59,32 +59,30 @@ var CrossNamespaceKinds = map[string]bool{
 // IsCrossNamespacePrefix reports whether prefix is a bare kind/ scan
 // that must fan out across shards.
 func IsCrossNamespacePrefix(prefix string) bool {
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
+	slash := strings.IndexByte(prefix, '/')
+	if slash < 0 {
+		return CrossNamespaceKinds[prefix]
 	}
-	parts := strings.SplitN(prefix, "/", 3)
-	if len(parts) < 2 {
-		return false
-	}
-	if !CrossNamespaceKinds[parts[0]] {
+	if !CrossNamespaceKinds[prefix[:slash]] {
 		return false
 	}
 	// "ns/" scans every namespace; "ns/foo/" is a single key.
-	return parts[1] == ""
+	rest := prefix[slash+1:]
+	return len(rest) == 0 || rest[0] == '/'
 }
 
 // SplitPrefix returns (kind, ns, suffix) for a list prefix. ns may be
 // empty when IsCrossNamespacePrefix(prefix) is true.
 func SplitPrefix(prefix string) (kind, ns, suffix string) {
-	parts := strings.SplitN(prefix, "/", 3)
-	if len(parts) >= 1 {
-		kind = parts[0]
+	i := strings.IndexByte(prefix, '/')
+	if i < 0 {
+		return prefix, "", ""
 	}
-	if len(parts) >= 2 {
-		ns = parts[1]
+	kind = prefix[:i]
+	rest := prefix[i+1:]
+	j := strings.IndexByte(rest, '/')
+	if j < 0 {
+		return kind, rest, ""
 	}
-	if len(parts) >= 3 {
-		suffix = parts[2]
-	}
-	return
+	return kind, rest[:j], rest[j+1:]
 }

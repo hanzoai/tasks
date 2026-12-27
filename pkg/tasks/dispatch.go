@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"hanzo.ai/tasks/pkg/sdk/client"
 )
@@ -39,10 +41,13 @@ type dispatcher struct {
 
 	// secret signs task tokens. Random per-process; tokens issued
 	// before a restart are rejected (the worker simply re-subscribes).
-	secret [32]byte
+	secret   [32]byte
+	hmacPool sync.Pool
 
 	// subs[(ns, queue, kind)] → ordered list of subscribers.
 	subs map[subKey][]*subscription
+	// subByID[subID] → subscription for O(1) Unsubscribe.
+	subByID map[string]*subscription
 	// byPeer[peerID] → subscriptions held by that peer.
 	byPeer map[string][]*subscription
 	// rrIdx[(ns,queue,kind)] → round-robin index across subscribers.
@@ -57,8 +62,12 @@ type dispatcher struct {
 	wfByToken  map[string]*pendingWorkflowTask
 	actByToken map[string]*pendingActivityTask
 
-	// queries[token] → pending query awaiting a worker response.
-	queries map[string]*pendingQuery
+	// queries[token] → pending query awaiting a worker response, plus an
+	// intrusive FIFO list (oldest at head, newest at tail) for O(1) eviction.
+	queries      map[string]*pendingQuery
+	queryHead    *pendingQuery
+	queryTail    *pendingQuery
+	queryListLen int
 
 	// subVer increments whenever a worker subscribes so deferred recovery
 	// can skip redundant Postgres checks while worker subscriptions are unchanged.
@@ -121,6 +130,7 @@ type pendingActivityTask struct {
 func newDispatcher() *dispatcher {
 	d := &dispatcher{
 		subs:       make(map[subKey][]*subscription),
+		subByID:    make(map[string]*subscription),
 		byPeer:     make(map[string][]*subscription),
 		rrIdx:      make(map[subKey]int),
 		pendingWF:  make(map[subKey][]*pendingWorkflowTask),
@@ -135,23 +145,89 @@ func newDispatcher() *dispatcher {
 		// process which is the only correctness invariant.
 		copy(d.secret[:], []byte("tasks-fallback-secret-do-not-use"))
 	}
+	d.hmacPool = sync.Pool{
+		New: func() any {
+			return hmac.New(sha256.New, d.secret[:])
+		},
+	}
 	return d
 }
 
 // ── tokens ──────────────────────────────────────────────────────────
 
+var zeroByte = [1]byte{0}
+
+func writeStringHash(h hash.Hash, s string) {
+	if len(s) == 0 {
+		return
+	}
+	_, _ = h.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
 func (d *dispatcher) mintToken(prefix string, payload string) []byte {
-	mac := hmac.New(sha256.New, d.secret[:])
-	mac.Write([]byte(prefix))
-	mac.Write([]byte{0})
-	mac.Write([]byte(payload))
-	sum := mac.Sum(nil)
-	out := make([]byte, 0, len(prefix)+1+len(payload)+1+len(sum)*2)
-	out = append(out, prefix...)
-	out = append(out, '|')
-	out = append(out, payload...)
-	out = append(out, '|')
-	out = append(out, []byte(hex.EncodeToString(sum))...)
+	mac := d.hmacPool.Get().(hash.Hash)
+	mac.Reset()
+	writeStringHash(mac, prefix)
+	_, _ = mac.Write(zeroByte[:])
+	writeStringHash(mac, payload)
+	var sumBuf [sha256.Size]byte
+	sum := mac.Sum(sumBuf[:0])
+	d.hmacPool.Put(mac)
+
+	out := make([]byte, len(prefix)+1+len(payload)+1+sha256.Size*2)
+	pos := copy(out, prefix)
+	out[pos] = '|'
+	pos++
+	pos += copy(out[pos:], payload)
+	out[pos] = '|'
+	pos++
+	hex.Encode(out[pos:], sum)
+	return out
+}
+
+// mintToken3 mints "<prefix>|<p1>|<p2>|<rand>|<hmac>" without intermediate
+// string concatenation allocations.
+func (d *dispatcher) mintToken3(prefix, p1, p2 string) []byte {
+	var raw [12]byte
+	_, _ = rand.Read(raw[:])
+	var randHex [24]byte
+	hex.Encode(randHex[:], raw[:])
+
+	mac := d.hmacPool.Get().(hash.Hash)
+	mac.Reset()
+	writeStringHash(mac, prefix)
+	_, _ = mac.Write(zeroByte[:])
+	writeStringHash(mac, p1)
+	if p2 != "" {
+		_, _ = mac.Write([]byte{'|'})
+		writeStringHash(mac, p2)
+	}
+	_, _ = mac.Write([]byte{'|'})
+	_, _ = mac.Write(randHex[:])
+	var sumBuf [sha256.Size]byte
+	sum := mac.Sum(sumBuf[:0])
+	d.hmacPool.Put(mac)
+
+	extra := 0
+	if p2 != "" {
+		extra = 1 + len(p2)
+	}
+	out := make([]byte, len(prefix)+1+len(p1)+extra+1+len(randHex)+1+sha256.Size*2)
+	pos := copy(out, prefix)
+	out[pos] = '|'
+	pos++
+	pos += copy(out[pos:], p1)
+	if p2 != "" {
+		out[pos] = '|'
+		pos++
+		pos += copy(out[pos:], p2)
+	}
+	out[pos] = '|'
+	pos++
+	pos += copy(out[pos:], randHex[:])
+	out[pos] = '|'
+	pos++
+	hex.Encode(out[pos:], sum)
 	return out
 }
 
@@ -166,6 +242,7 @@ func (d *dispatcher) Subscribe(peerID, ns, queue string, kind taskKind) (string,
 
 	sub := &subscription{id: newRandID(), peerID: peerID, key: subKey{ns, queue, kind}}
 	d.subs[sub.key] = append(d.subs[sub.key], sub)
+	d.subByID[sub.id] = sub
 	d.byPeer[peerID] = append(d.byPeer[peerID], sub)
 
 	if dispatcherTrace {
@@ -190,24 +267,8 @@ var dispatcherTrace = os.Getenv("DISPATCH_TRACE") == "1"
 func (d *dispatcher) Unsubscribe(subID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for k, list := range d.subs {
-		for i, s := range list {
-			if s.id == subID {
-				d.subs[k] = append(list[:i], list[i+1:]...)
-				if peerSubs, ok := d.byPeer[s.peerID]; ok {
-					for j, ps := range peerSubs {
-						if ps.id == subID {
-							d.byPeer[s.peerID] = append(peerSubs[:j], peerSubs[j+1:]...)
-							break
-						}
-					}
-					if len(d.byPeer[s.peerID]) == 0 {
-						delete(d.byPeer, s.peerID)
-					}
-				}
-				return
-			}
-		}
+	if s, ok := d.subByID[subID]; ok {
+		d.removeSubLocked(s)
 	}
 }
 
@@ -221,6 +282,7 @@ func (d *dispatcher) RemovePeer(peerID string) {
 		return
 	}
 	for _, s := range subs {
+		delete(d.subByID, s.id)
 		list := d.subs[s.key]
 		for i, x := range list {
 			if x.id == s.id {
@@ -253,6 +315,7 @@ func (d *dispatcher) pickLocked(key subKey) *subscription {
 // hook, so a leaked subscription is only discovered when a server-push Send to
 // its peer fails. Caller holds d.mu.
 func (d *dispatcher) removeSubLocked(sub *subscription) {
+	delete(d.subByID, sub.id)
 	list := d.subs[sub.key]
 	for i, x := range list {
 		if x.id == sub.id {
@@ -327,21 +390,29 @@ func (d *dispatcher) deliverActLocked(key subKey, t *pendingActivityTask) bool {
 func (d *dispatcher) drainLocked(sub *subscription) {
 	key := sub.key
 	if key.kind == kindWorkflow {
-		for len(d.pendingWF[key]) > 0 {
-			t := d.pendingWF[key][0]
+		q := d.pendingWF[key]
+		for len(q) > 0 {
+			t := q[0]
 			if !d.deliverWFLocked(key, t) {
+				d.pendingWF[key] = q
 				return // no live subscriber — leave the backlog queued
 			}
-			d.pendingWF[key] = d.pendingWF[key][1:]
+			q[0] = nil
+			q = q[1:]
 		}
+		delete(d.pendingWF, key)
 	} else {
-		for len(d.pendingAct[key]) > 0 {
-			t := d.pendingAct[key][0]
+		q := d.pendingAct[key]
+		for len(q) > 0 {
+			t := q[0]
 			if !d.deliverActLocked(key, t) {
+				d.pendingAct[key] = q
 				return
 			}
-			d.pendingAct[key] = d.pendingAct[key][1:]
+			q[0] = nil
+			q = q[1:]
 		}
+		delete(d.pendingAct, key)
 	}
 }
 
@@ -364,7 +435,7 @@ func (d *dispatcher) EnqueueWorkflowTask(principal Principal, ns, queue, workflo
 		input:        input,
 		scheduledAt:  time.Now(),
 	}
-	t.token = d.mintToken("wf", workflowID+"|"+runID+"|"+newRandID())
+	t.token = d.mintToken3("wf", workflowID, runID)
 	t.tokenStr = string(t.token)
 	d.wfByToken[t.tokenStr] = t
 
@@ -403,7 +474,7 @@ func (d *dispatcher) DispatchActivity(principal Principal, ns, queue, workflowID
 		heartbeatMs:    heartbeatMs,
 		scheduledAt:    time.Now(),
 	}
-	t.token = d.mintToken("act", activityID+"|"+newRandID())
+	t.token = d.mintToken3("act", activityID, "")
 	t.tokenStr = string(t.token)
 	d.actByToken[t.tokenStr] = t
 
@@ -456,7 +527,9 @@ func wfKey(ns, wfID, runID string) string {
 func newRandID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	var dst [24]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
 }
 
 // ── native binary ZAP delivery body encoders ────────────────────────
@@ -549,8 +622,11 @@ func (d *dispatcher) HasSubscribers(ns, queue string, kind taskKind) bool {
 // ── query push / respond (native binary ZAP) ───────────────────────
 
 type pendingQuery struct {
+	token string
 	resCh chan queryResponse
 	at    time.Time
+	prev  *pendingQuery
+	next  *pendingQuery
 }
 
 // maxPendingQueries caps the in-flight query map. Past this point a new
@@ -569,6 +645,37 @@ type queryResponse struct {
 	errMsg string
 }
 
+func (d *dispatcher) linkQueryLocked(pq *pendingQuery) {
+	pq.prev = d.queryTail
+	pq.next = nil
+	if d.queryTail != nil {
+		d.queryTail.next = pq
+	} else {
+		d.queryHead = pq
+	}
+	d.queryTail = pq
+	d.queryListLen++
+}
+
+func (d *dispatcher) unlinkQueryLocked(pq *pendingQuery) {
+	linked := pq.prev != nil || pq.next != nil || d.queryHead == pq
+	if pq.prev != nil {
+		pq.prev.next = pq.next
+	} else if d.queryHead == pq {
+		d.queryHead = pq.next
+	}
+	if pq.next != nil {
+		pq.next.prev = pq.prev
+	} else if d.queryTail == pq {
+		d.queryTail = pq.prev
+	}
+	pq.prev = nil
+	pq.next = nil
+	if linked && d.queryListLen > 0 {
+		d.queryListLen--
+	}
+}
+
 // PushQuery picks a subscribed worker for (ns, queue, kindWorkflow),
 // mints a query token, and sends OpcodeDeliverQuery. Returns the token
 // (used as map key for the response) and the response channel that
@@ -583,21 +690,21 @@ func (d *dispatcher) PushQuery(ns, queue, workflowID, runID, queryType string, a
 	if d.queries == nil {
 		d.queries = make(map[string]*pendingQuery)
 	}
-	d.evictExpiredQueriesLocked()
+	now := time.Now()
+	d.evictExpiredQueriesAtLocked(now)
 	if len(d.queries) >= maxPendingQueries {
 		d.evictOldestQueryLocked()
 	}
 	token := newRandID()
-	pq := &pendingQuery{resCh: make(chan queryResponse, 1), at: time.Now()}
+	pq := &pendingQuery{token: token, resCh: make(chan queryResponse, 1), at: now}
 	d.queries[token] = pq
+	d.linkQueryLocked(pq)
 	send := d.send
 	peer := sub.peerID
 	d.mu.Unlock()
 
 	if send == nil {
-		d.mu.Lock()
-		delete(d.queries, token)
-		d.mu.Unlock()
+		d.CancelQuery(token)
 		return "", nil, fmt.Errorf("dispatcher send not wired")
 	}
 	body := client.EncodeQueryDelivery(OpcodeDeliverQuery, client.QueryDelivery{
@@ -609,9 +716,7 @@ func (d *dispatcher) PushQuery(ns, queue, workflowID, runID, queryType string, a
 		Args:       args,
 	})
 	if err := send(peer, OpcodeDeliverQuery, body); err != nil {
-		d.mu.Lock()
-		delete(d.queries, token)
-		d.mu.Unlock()
+		d.CancelQuery(token)
 		return "", nil, err
 	}
 	return token, pq.resCh, nil
@@ -624,6 +729,7 @@ func (d *dispatcher) CompleteQuery(token string, result []byte, errMsg string) b
 	pq, ok := d.queries[token]
 	if ok {
 		delete(d.queries, token)
+		d.unlinkQueryLocked(pq)
 	}
 	d.mu.Unlock()
 	if !ok {
@@ -636,25 +742,54 @@ func (d *dispatcher) CompleteQuery(token string, result []byte, errMsg string) b
 // CancelQuery drops the pending query without resolving (caller timeout).
 func (d *dispatcher) CancelQuery(token string) {
 	d.mu.Lock()
-	delete(d.queries, token)
+	if pq, ok := d.queries[token]; ok {
+		delete(d.queries, token)
+		d.unlinkQueryLocked(pq)
+	}
 	d.mu.Unlock()
 }
 
 // evictExpiredQueriesLocked drops queries older than pendingQueryTTL.
 // Caller holds d.mu.
 func (d *dispatcher) evictExpiredQueriesLocked() {
-	cutoff := time.Now().Add(-pendingQueryTTL)
+	d.evictExpiredQueriesAtLocked(time.Now())
+}
+
+// evictExpiredQueriesAtLocked drops queries older than pendingQueryTTL from
+// the FIFO head in O(k) time (O(1) when head is fresh). Falls back to scanning
+// d.queries only if entries were inserted directly outside PushQuery.
+// Caller holds d.mu.
+func (d *dispatcher) evictExpiredQueriesAtLocked(now time.Time) {
+	if len(d.queries) == 0 {
+		return
+	}
+	cutoff := now.Add(-pendingQueryTTL)
+	if d.queryListLen == len(d.queries) {
+		for d.queryHead != nil && d.queryHead.at.Before(cutoff) {
+			pq := d.queryHead
+			d.unlinkQueryLocked(pq)
+			delete(d.queries, pq.token)
+		}
+		return
+	}
 	for tok, pq := range d.queries {
 		if pq.at.Before(cutoff) {
+			d.unlinkQueryLocked(pq)
 			delete(d.queries, tok)
 		}
 	}
 }
 
-// evictOldestQueryLocked drops the single oldest pending query.
-// Bounded-overflow safety net for the maxPendingQueries cap. O(n).
-// Caller holds d.mu.
+// evictOldestQueryLocked drops the single oldest pending query in O(1) when
+// tracked by the FIFO list, falling back to O(n) scan for direct map inserts.
+// Bounded-overflow safety net for the maxPendingQueries cap. Caller holds d.mu.
 func (d *dispatcher) evictOldestQueryLocked() {
+	if d.queryHead != nil && d.queryListLen == len(d.queries) {
+		pq := d.queryHead
+		d.unlinkQueryLocked(pq)
+		delete(d.queries, pq.token)
+		return
+	}
 	var (
 		oldestTok string
 		oldestAt  time.Time
@@ -666,6 +801,9 @@ func (d *dispatcher) evictOldestQueryLocked() {
 		}
 	}
 	if oldestTok != "" {
+		if pq := d.queries[oldestTok]; pq != nil {
+			d.unlinkQueryLocked(pq)
+		}
 		delete(d.queries, oldestTok)
 	}
 }

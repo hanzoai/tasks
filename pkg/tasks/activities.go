@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,41 @@ var ErrStaleLease = errors.New("activity conflict: stale lease")
 // operator paused. Maps to HTTP 409 Conflict so workers yield GPU resources
 // cleanly without burning a retry attempt.
 var ErrActivityPaused = errors.New("activity conflict: paused")
+
+type typedHistoryEvent struct {
+	EventId    int64  `json:"eventId"`
+	EventTime  string `json:"eventTime"`
+	EventType  string `json:"eventType"`
+	Attributes any    `json:"attributes,omitempty"`
+}
+
+type actScheduledAttrs struct {
+	ActivityType string `json:"activityType"`
+	Identity     string `json:"identity"`
+	Input        any    `json:"input"`
+	TaskQueue    string `json:"taskQueue"`
+}
+
+type actStartedAttrs struct {
+	Attempt     int    `json:"attempt"`
+	Identity    string `json:"identity"`
+	LeaseEpoch  int64  `json:"leaseEpoch"`
+	LeaseExpiry string `json:"leaseExpiry"`
+}
+
+type actHeartbeatAttrs struct {
+	Details any `json:"details"`
+}
+
+type actCompletedAttrs struct {
+	Identity string `json:"identity"`
+	Result   any    `json:"result"`
+}
+
+type actCanceledAttrs struct {
+	Identity string `json:"identity"`
+	Reason   string `json:"reason"`
+}
 
 // activityIdempotency stores the runId previously associated with
 // (activityId, requestId) so retried StartActivity calls converge.
@@ -91,14 +127,25 @@ func (e *engine) StartActivity(ns, activityID, runID string, typ TypeRef, taskQu
 // (so enqueuing into an unlinked GPU lane refuses with "not registered").
 func (e *engine) requireActivityNamespace(ns string) (string, error) {
 	ns = normalizeNamespace(ns)
+	if e.knownNS != nil {
+		if _, ok := e.knownNS.Load(nsCacheKey{principal: e.principal, ns: ns}); ok {
+			return ns, nil
+		}
+	}
 	if ns == defaultNamespace {
 		if _, err := e.namespace(ns); err != nil {
 			return "", err
+		}
+		if e.knownNS != nil {
+			e.knownNS.Store(nsCacheKey{principal: e.principal, ns: ns}, struct{}{})
 		}
 		return ns, nil
 	}
 	if _, ok, _ := e.DescribeNamespace(ns); !ok {
 		return "", fmt.Errorf("namespace %q not registered", ns)
+	}
+	if e.knownNS != nil {
+		e.knownNS.Store(nsCacheKey{principal: e.principal, ns: ns}, struct{}{})
 	}
 	return ns, nil
 }
@@ -160,10 +207,11 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 	}
 	var idemKey string
 	if opts.RequestID != "" {
-		idemKey = fmt.Sprintf("aidem/%s/%s/%s", ns, opts.ActivityID, opts.RequestID)
+		idemKey = "aidem/" + ns + "/" + opts.ActivityID + "/" + opts.RequestID
 	}
 
 	var runAtNs int64
+	var built StandaloneActivity
 	res, err := e.store.be.enqueueActivity(context.Background(), e.principal, ns, idemKey, func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error) {
 		nowNs := now.UnixNano()
 		notBeforeStr := ""
@@ -173,12 +221,13 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 			runAtNs = nb.UnixNano()
 			notBeforeStr = nb.Format(time.RFC3339Nano)
 		}
-		a := StandaloneActivity{
+		nowStr := now.Format(time.RFC3339)
+		built = StandaloneActivity{
 			Execution:              ExecutionRef{WorkflowId: opts.ActivityID, RunId: runID},
 			Type:                   opts.Type,
 			TaskQueue:              taskQueue,
 			Status:                 activityStateScheduled,
-			StartTime:              now.Format(time.RFC3339),
+			StartTime:              nowStr,
 			RetryPolicy:            opts.RetryPolicy,
 			Input:                  opts.Input,
 			Identity:               opts.Identity,
@@ -193,22 +242,22 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 			ScheduleId:             opts.ScheduleID,
 			HistoryLength:          1,
 		}
-		ev := &HistoryEvent{
+		ev := typedHistoryEvent{
 			EventId:   1,
-			EventTime: now.Format(time.RFC3339),
+			EventTime: nowStr,
 			EventType: "ACTIVITY_TASK_SCHEDULED",
-			Attributes: map[string]any{
-				"activityType": opts.Type.Name,
-				"taskQueue":    taskQueue,
-				"input":        opts.Input,
-				"identity":     opts.Identity,
+			Attributes: actScheduledAttrs{
+				ActivityType: opts.Type.Name,
+				Identity:     opts.Identity,
+				Input:        opts.Input,
+				TaskQueue:    taskQueue,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&built)
 		if err != nil {
 			return storepkg.ActivityQueueEntry{}, "", nil, "", nil, nil, err
 		}
-		histJSON, err := json.Marshal(ev)
+		histJSON, err := json.Marshal(&ev)
 		if err != nil {
 			return storepkg.ActivityQueueEntry{}, "", nil, "", nil, nil, err
 		}
@@ -240,10 +289,8 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 		return nil, false, err
 	}
 	var out StandaloneActivity
-	if err := json.Unmarshal(res.Value, &out); err != nil {
-		return nil, false, err
-	}
 	if res.Created {
+		out = built
 		e.emit(Event{Kind: "activity.scheduled", Namespace: ns, WorkflowID: out.Execution.WorkflowId, RunID: out.Execution.RunId, Data: &out})
 		wakeup := storepkg.ActivityWakeup{
 			Principal: e.principal.String(),
@@ -255,6 +302,10 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 			wakeup.RunAtNs = runAtNs
 		}
 		e.actNotify.HandleWakeup(wakeup)
+	} else {
+		if err := json.Unmarshal(res.Value, &out); err != nil {
+			return nil, false, err
+		}
 	}
 	return &out, res.Created, nil
 }
@@ -297,6 +348,27 @@ func formatNotBefore(now time.Time, d time.Duration) string {
 }
 
 func ahistKey(ns, activityID, runID string, eventID int64) string {
+	var numBuf [20]byte
+	digits := strconv.AppendInt(numBuf[:0], eventID, 10)
+	var padded [20]byte
+	if eventID >= 0 && len(digits) <= 20 {
+		pad := 20 - len(digits)
+		for i := 0; i < pad; i++ {
+			padded[i] = '0'
+		}
+		copy(padded[pad:], digits)
+		var b strings.Builder
+		b.Grow(6 + len(ns) + 1 + len(activityID) + 1 + len(runID) + 1 + 20)
+		b.WriteString("ahist/")
+		b.WriteString(ns)
+		b.WriteByte('/')
+		b.WriteString(activityID)
+		b.WriteByte('/')
+		b.WriteString(runID)
+		b.WriteByte('/')
+		b.Write(padded[:])
+		return b.String()
+	}
 	return fmt.Sprintf("ahist/%s/%s/%s/%020d", ns, activityID, runID, eventID)
 }
 
@@ -415,7 +487,7 @@ func reapActivityMutator(p Principal, ns string, rawAct []byte, now time.Time) (
 	}, nil
 }
 
-func buildClaimMutator(ns, identity string, lease time.Duration) storepkg.ActivityClaimMutator {
+func buildClaimMutator(ns, identity string, lease time.Duration, out *StandaloneActivity) storepkg.ActivityClaimMutator {
 	return func(rawAct []byte, newEpoch int64, newToken string, now time.Time) ([]byte, string, []byte, int64, int64, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
@@ -423,36 +495,40 @@ func buildClaimMutator(ns, identity string, lease time.Duration) storepkg.Activi
 		}
 		ttl := activityLeaseTTL(&a, lease)
 		leaseStr, leaseExpNs := formatLeaseExpiry(now, ttl)
+		nowStr := now.Format(time.RFC3339)
 		a.Status = activityStateStarted
 		a.Identity = identity
 		a.NotBefore = ""
-		a.LastHeartbeatTime = now.Format(time.RFC3339)
+		a.LastHeartbeatTime = nowStr
 		a.LeaseExpiry = leaseStr
 		a.LeaseEpoch = newEpoch
 		a.LeaseToken = newToken
 		a.HistoryLength++
-		ev := &HistoryEvent{
+		ev := typedHistoryEvent{
 			EventId:   a.HistoryLength,
-			EventTime: now.Format(time.RFC3339),
+			EventTime: nowStr,
 			EventType: "ACTIVITY_TASK_STARTED",
-			Attributes: map[string]any{
-				"identity":    identity,
-				"attempt":     a.Attempt,
-				"leaseExpiry": a.LeaseExpiry,
-				"leaseEpoch":  a.LeaseEpoch,
+			Attributes: actStartedAttrs{
+				Attempt:     a.Attempt,
+				Identity:    identity,
+				LeaseEpoch:  a.LeaseEpoch,
+				LeaseExpiry: a.LeaseExpiry,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return nil, "", nil, 0, 0, err
 		}
-		histJSON, err := json.Marshal(ev)
+		histJSON, err := json.Marshal(&ev)
 		if err != nil {
 			return nil, "", nil, 0, 0, err
 		}
 		var hbNs int64
 		if d, err := time.ParseDuration(a.HeartbeatTimeout); err == nil && d > 0 {
 			hbNs = d.Nanoseconds()
+		}
+		if out != nil {
+			*out = a
 		}
 		return actJSON, ahistKey(ns, a.Execution.WorkflowId, a.Execution.RunId, ev.EventId), histJSON, leaseExpNs, hbNs, nil
 	}
@@ -501,6 +577,7 @@ func (e *engine) claimNextActivityOnce(ctx context.Context, ns, taskQueue, ident
 	if e.isTaskQueuePaused(ns, taskQueue, identity) {
 		return nil, false, 0, nil
 	}
+	var out StandaloneActivity
 	res, err := e.store.be.claimActivity(
 		ctx,
 		e.principal,
@@ -509,7 +586,7 @@ func (e *engine) claimNextActivityOnce(ctx context.Context, ns, taskQueue, ident
 		identity,
 		16,
 		reapActivityMutator,
-		buildClaimMutator(ns, identity, lease),
+		buildClaimMutator(ns, identity, lease, &out),
 	)
 	if err != nil {
 		return nil, false, 0, err
@@ -541,20 +618,16 @@ func (e *engine) claimNextActivityOnce(ctx context.Context, ns, taskQueue, ident
 		}
 		return nil, false, nextDue, nil
 	}
-	var out StandaloneActivity
-	if err := json.Unmarshal(res.Value, &out); err != nil {
-		return nil, false, 0, err
+	if out.Execution.WorkflowId == "" {
+		if err := json.Unmarshal(res.Value, &out); err != nil {
+			return nil, false, 0, err
+		}
 	}
 	e.emit(Event{Kind: "activity.started", Namespace: ns, WorkflowID: out.Execution.WorkflowId, RunID: out.Execution.RunId, Data: &out})
 	// Arm any waiting peer's shared next-due timer for this lease's expiry so
 	// an abandoned lease is reclaimed immediately at expiry without polling.
 	if ttl := activityLeaseTTL(&out, lease); ttl > 0 {
-		e.actNotify.ScheduleDue(e.principal.String(), ns, out.TaskQueue, ttl)
-		if out.TaskQueue != "" {
-			e.actNotify.ScheduleDue(e.principal.String(), ns, "", ttl)
-		}
-		e.actNotify.ScheduleDue(fairPrincipalKey, ns, out.TaskQueue, ttl)
-		e.actNotify.ScheduleDue(fairPrincipalKey, ns, "", ttl)
+		e.actNotify.ScheduleDueClaim(e.principal.String(), ns, out.TaskQueue, ttl)
 	}
 	return &out, true, 0, nil
 }
@@ -642,6 +715,7 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 		case <-w.ch:
 			wokenOnce = true
 			fallbackDelay = 250 * time.Millisecond
+			shouldCascade := w.cascade.Swap(false)
 			a, ok, nextDue, err = e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -650,9 +724,12 @@ func (e *engine) ClaimNextActivityWait(ctx context.Context, ns, taskQueue, ident
 				return nil, false, err
 			}
 			if ok {
-				// Cascade 1 wakeup to a peer waiter in case multiple tasks
-				// matured at the same timestamp or NOTIFYs coalesced.
-				e.actNotify.CascadeWake(pStr, ns, taskQueue)
+				// Cascade 1 wakeup to a peer waiter only when woken by a
+				// timer/reconcile/resume signal where multiple tasks may have
+				// matured together; exact-count enqueues already woke Count peers.
+				if shouldCascade {
+					e.actNotify.CascadeWake(pStr, ns, taskQueue)
+				}
 				return a, true, nil
 			}
 			if nextDue > 0 {
@@ -721,6 +798,7 @@ func (e *engine) ClaimNextActivityFair(ctx context.Context, ns, taskQueue, ident
 		case <-w.ch:
 			wokenOnce = true
 			fallbackDelay = 250 * time.Millisecond
+			shouldCascade := w.cascade.Swap(false)
 			p, a, ok, nextDue, err = e.claimNextActivityFairOnce(ctx, ns, taskQueue, identity, lease)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -729,7 +807,9 @@ func (e *engine) ClaimNextActivityFair(ctx context.Context, ns, taskQueue, ident
 				return Principal{}, nil, false, err
 			}
 			if ok {
-				e.actNotify.CascadeWake(fairPrincipalKey, ns, taskQueue)
+				if shouldCascade {
+					e.actNotify.CascadeWake(fairPrincipalKey, ns, taskQueue)
+				}
 				return p, a, true, nil
 			}
 			if nextDue > 0 {
@@ -961,10 +1041,10 @@ func checkLeaseFence(a *StandaloneActivity, q *storepkg.ActivityQueueEntry, f le
 // CancelActivity transitions the activity to CANCELED. Rejected if the
 // activity is already in a terminal state.
 func (e *engine) CancelActivity(ns, activityID, runID, reason, identity string) error {
-	return e.activityTerminalFenced(ns, activityID, runID, activityStateCanceled, "ACTIVITY_TASK_CANCELED", "activity.canceled", map[string]any{
-		"reason":   reason,
-		"identity": identity,
-	}, "", "", leaseFence{})
+	return e.activityTerminalFenced(ns, activityID, runID, activityStateCanceled, "ACTIVITY_TASK_CANCELED", "activity.canceled", actCanceledAttrs{
+		Identity: identity,
+		Reason:   reason,
+	}, nil, false, "", leaseFence{})
 }
 
 // CompleteActivity transitions the activity to COMPLETED with a result.
@@ -975,10 +1055,10 @@ func (e *engine) CompleteActivity(ns, activityID, runID string, result any, iden
 // CompleteActivityFenced transitions the activity to COMPLETED after verifying
 // lease fencing (leaseEpoch/leaseToken/identity/expiry) atomically in the store.
 func (e *engine) CompleteActivityFenced(ns, activityID, runID string, result any, identity string, leaseEpoch int64, leaseToken string) error {
-	return e.activityTerminalFenced(ns, activityID, runID, activityStateCompleted, "ACTIVITY_TASK_COMPLETED", "activity.completed", map[string]any{
-		"result":   result,
-		"identity": identity,
-	}, "result", "", leaseFence{identity: identity, leaseEpoch: leaseEpoch, leaseToken: leaseToken})
+	return e.activityTerminalFenced(ns, activityID, runID, activityStateCompleted, "ACTIVITY_TASK_COMPLETED", "activity.completed", actCompletedAttrs{
+		Identity: identity,
+		Result:   result,
+	}, result, true, "", leaseFence{identity: identity, leaseEpoch: leaseEpoch, leaseToken: leaseToken})
 }
 
 // ReleaseActivity returns a STARTED activity to SCHEDULED without consuming an
@@ -991,7 +1071,8 @@ func (e *engine) ReleaseActivity(ns, activityID, runID, reason, identity string,
 // ReleaseActivityFenced is ReleaseActivity with explicit lease epoch/token fencing.
 func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity string, delay time.Duration, leaseEpoch int64, leaseToken string) error {
 	ns = normalizeNamespace(ns)
-	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1031,7 +1112,7 @@ func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity s
 				"notBefore":  a.NotBefore,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -1056,6 +1137,7 @@ func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity s
 			wakeRunAt = targetNs
 		}
 		entry := activityEntryFromDoc(e.principal, ns, &a, schedNs, runAtNs, 0, nowNs)
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -1074,10 +1156,7 @@ func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity s
 	if err != nil {
 		return err
 	}
-	var out StandaloneActivity
-	if json.Unmarshal(updated, &out) == nil {
-		e.emit(Event{Kind: "activity.deferred", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
-	}
+	e.emit(Event{Kind: "activity.deferred", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
 	if wakeup != nil {
 		e.actNotify.HandleWakeup(*wakeup)
 	}
@@ -1095,7 +1174,8 @@ func (e *engine) FailActivity(ns, activityID, runID, cause, identity string) err
 func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity string, leaseEpoch int64, leaseToken string) error {
 	ns = normalizeNamespace(ns)
 	var retrying bool
-	updated, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1110,6 +1190,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 			return storepkg.ActivityMutationPlan{}, err
 		}
 		nowNs := now.UnixNano()
+		nowStr := now.Format(time.RFC3339)
 		if a.MaximumAttempts > 0 && a.Attempt < a.MaximumAttempts && !isNonRetryableCause(cause, a.RetryPolicy) {
 			retrying = true
 			backoff := standaloneRetryBackoff(a.RetryPolicy, a.Attempt)
@@ -1123,7 +1204,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 			a.HistoryLength++
 			ev := &HistoryEvent{
 				EventId:   a.HistoryLength,
-				EventTime: now.Format(time.RFC3339),
+				EventTime: nowStr,
 				EventType: "ACTIVITY_TASK_RETRY_SCHEDULED",
 				Attributes: map[string]any{
 					"cause":     cause,
@@ -1132,7 +1213,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 					"notBefore": a.NotBefore,
 				},
 			}
-			actJSON, err := json.Marshal(a)
+			actJSON, err := json.Marshal(&a)
 			if err != nil {
 				return storepkg.ActivityMutationPlan{}, err
 			}
@@ -1150,6 +1231,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 			if backoff > 0 {
 				wakeRunAt = targetNs
 			}
+			out = a
 			return storepkg.ActivityMutationPlan{
 				ActJSON:  actJSON,
 				HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -1168,19 +1250,19 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 
 		retrying = false
 		a.Status = activityStateFailed
-		a.CloseTime = now.Format(time.RFC3339)
+		a.CloseTime = nowStr
 		a.FailureCause = cause
 		a.HistoryLength++
 		ev := &HistoryEvent{
 			EventId:   a.HistoryLength,
-			EventTime: now.Format(time.RFC3339),
+			EventTime: nowStr,
 			EventType: "ACTIVITY_TASK_FAILED",
 			Attributes: map[string]any{
 				"cause":    cause,
 				"identity": identity,
 			},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -1188,6 +1270,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -1198,15 +1281,12 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 	if err != nil {
 		return err
 	}
-	var out StandaloneActivity
-	if json.Unmarshal(updated, &out) == nil {
-		if retrying {
-			e.recordFailure(standaloneFailureIdentity(ns, &out), true, cause)
-			e.emit(Event{Kind: "activity.retrying", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
-		} else {
-			e.emit(Event{Kind: "activity.failed", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
-			e.recordFailure(standaloneFailureIdentity(ns, &out), false, cause)
-		}
+	if retrying {
+		e.recordFailure(standaloneFailureIdentity(ns, &out), true, cause)
+		e.emit(Event{Kind: "activity.retrying", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
+	} else {
+		e.emit(Event{Kind: "activity.failed", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
+		e.recordFailure(standaloneFailureIdentity(ns, &out), false, cause)
 	}
 	if wakeup != nil {
 		e.actNotify.HandleWakeup(*wakeup)
@@ -1302,19 +1382,17 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 			action = storepkg.ActivityQueueUpsert
 		}
 		a.HistoryLength++
-		ev := &HistoryEvent{
-			EventId:   a.HistoryLength,
-			EventTime: now.Format(time.RFC3339),
-			EventType: "ACTIVITY_TASK_HEARTBEAT",
-			Attributes: map[string]any{
-				"details": details,
-			},
+		ev := typedHistoryEvent{
+			EventId:    a.HistoryLength,
+			EventTime:  a.LastHeartbeatTime,
+			EventType:  "ACTIVITY_TASK_HEARTBEAT",
+			Attributes: actHeartbeatAttrs{Details: details},
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
-		histJSON, err := json.Marshal(ev)
+		histJSON, err := json.Marshal(&ev)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
@@ -1337,7 +1415,9 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 	if err != nil {
 		return err
 	}
-	e.emit(Event{Kind: "activity.heartbeat", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: map[string]any{"details": details}})
+	if e.broker.hasListeners() {
+		e.emit(Event{Kind: "activity.heartbeat", Namespace: ns, WorkflowID: activityID, RunID: runID, Data: map[string]any{"details": details}})
+	}
 	return nil
 }
 
@@ -1390,12 +1470,13 @@ func isActivityTerminal(s string) bool {
 }
 
 func actKey(ns, activityID, runID string) string {
-	return fmt.Sprintf("act/%s/%s/%s", ns, activityID, runID)
+	return "act/" + ns + "/" + activityID + "/" + runID
 }
 
-func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType, evKind string, attrs map[string]any, resultField, cause string, fence leaseFence) error {
+func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType, evKind string, attrs any, result any, setResult bool, cause string, fence leaseFence) error {
 	ns = normalizeNamespace(ns)
-	updated, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	var out StandaloneActivity
+	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1409,29 +1490,31 @@ func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType
 		if err := checkLeaseFence(&a, q, fence, now); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
+		nowStr := now.Format(time.RFC3339)
 		a.Status = status
-		a.CloseTime = now.Format(time.RFC3339)
-		if resultField == "result" {
-			a.Result = attrs["result"]
+		a.CloseTime = nowStr
+		if setResult {
+			a.Result = result
 		}
 		if cause != "" {
 			a.FailureCause = cause
 		}
 		a.HistoryLength++
-		ev := &HistoryEvent{
+		ev := typedHistoryEvent{
 			EventId:    a.HistoryLength,
-			EventTime:  now.Format(time.RFC3339),
+			EventTime:  nowStr,
 			EventType:  eventType,
 			Attributes: attrs,
 		}
-		actJSON, err := json.Marshal(a)
+		actJSON, err := json.Marshal(&a)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
-		histJSON, err := json.Marshal(ev)
+		histJSON, err := json.Marshal(&ev)
 		if err != nil {
 			return storepkg.ActivityMutationPlan{}, err
 		}
+		out = a
 		return storepkg.ActivityMutationPlan{
 			ActJSON:  actJSON,
 			HistKey:  ahistKey(ns, activityID, runID, ev.EventId),
@@ -1442,15 +1525,12 @@ func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType
 	if err != nil {
 		return err
 	}
-	var out StandaloneActivity
-	if json.Unmarshal(updated, &out) == nil {
-		e.emit(Event{Kind: evKind, Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
-		switch status {
-		case activityStateFailed:
-			e.recordFailure(standaloneFailureIdentity(ns, &out), false, cause)
-		case activityStateCompleted:
-			e.clearFailure(standaloneFailureIdentity(ns, &out))
-		}
+	e.emit(Event{Kind: evKind, Namespace: ns, WorkflowID: activityID, RunID: runID, Data: &out})
+	switch status {
+	case activityStateFailed:
+		e.recordFailure(standaloneFailureIdentity(ns, &out), false, cause)
+	case activityStateCompleted:
+		e.clearFailure(standaloneFailureIdentity(ns, &out))
 	}
 	return nil
 }

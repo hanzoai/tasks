@@ -279,7 +279,7 @@ func (w *workerTransport) StartChildWorkflow(ctx context.Context, req StartChild
 
 // encodeRespondWorkflowCompleted serialises the commands blob.
 func encodeRespondWorkflowCompleted(req RespondWorkflowTaskCompletedRequest) []byte {
-	b := zap.NewBuilder(len(req.TaskToken) + len(req.Commands) + 64)
+	b := zap.NewBuilder(zap.HeaderSize + 32 + len(req.TaskToken) + len(req.Commands) + 16)
 	obj := b.StartObject(32)
 	obj.SetBytes(FieldTaskToken, req.TaskToken)
 	obj.SetBytes(FieldCommandsBytes, req.Commands)
@@ -289,7 +289,7 @@ func encodeRespondWorkflowCompleted(req RespondWorkflowTaskCompletedRequest) []b
 
 // encodeRespondActivityCompleted serialises an activity success.
 func encodeRespondActivityCompleted(req RespondActivityTaskCompletedRequest) []byte {
-	b := zap.NewBuilder(len(req.TaskToken) + len(req.Result) + 64)
+	b := zap.NewBuilder(zap.HeaderSize + 32 + len(req.TaskToken) + len(req.Result) + 16)
 	obj := b.StartObject(32)
 	obj.SetBytes(FieldTaskToken, req.TaskToken)
 	obj.SetBytes(FieldResultBytes, req.Result)
@@ -299,7 +299,7 @@ func encodeRespondActivityCompleted(req RespondActivityTaskCompletedRequest) []b
 
 // encodeRespondActivityFailed serialises an activity failure.
 func encodeRespondActivityFailed(req RespondActivityTaskFailedRequest) []byte {
-	b := zap.NewBuilder(len(req.TaskToken) + len(req.Failure) + 64)
+	b := zap.NewBuilder(zap.HeaderSize + 32 + len(req.TaskToken) + len(req.Failure) + 16)
 	obj := b.StartObject(32)
 	obj.SetBytes(FieldTaskToken, req.TaskToken)
 	obj.SetBytes(FieldFailureBytes, req.Failure)
@@ -309,7 +309,7 @@ func encodeRespondActivityFailed(req RespondActivityTaskFailedRequest) []byte {
 
 // encodeHeartbeatReq serialises a heartbeat request.
 func encodeHeartbeatReq(req RecordActivityTaskHeartbeatRequest) []byte {
-	b := zap.NewBuilder(len(req.TaskToken) + len(req.Details) + 64)
+	b := zap.NewBuilder(zap.HeaderSize + 32 + len(req.TaskToken) + len(req.Details) + 16)
 	obj := b.StartObject(32)
 	obj.SetBytes(FieldTaskToken, req.TaskToken)
 	obj.SetBytes(FieldDetailsBytes, req.Details)
