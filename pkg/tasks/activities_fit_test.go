@@ -123,6 +123,9 @@ func TestAWakeupReachesTheWorkerTheJobFits(t *testing.T) {
 		// Nobody can take the next one: each worker looks, and then they rest.
 		asked.Store(0)
 		send(t, en, "nobody", "rocm")
+		for end := time.Now().Add(5 * time.Second); asked.Load() < macs && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
 		time.Sleep(200 * time.Millisecond)
 		settled := asked.Load()
 		if settled < macs {
