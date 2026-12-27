@@ -579,6 +579,11 @@ func (e *engine) isSharedWithoutHealthyListen() bool {
 	return true
 }
 
+// firstFallback is how soon a waiting worker looks again without a listener. The wait
+// doubles to a second and starts over only once the listener is back: the look itself
+// is no sign of work.
+const firstFallback = 250 * time.Millisecond
+
 // A claim looks at the first readyWindow ready activities for one that fits, and
 // further back, to readyMost, while none of a full window did.
 const (
@@ -697,12 +702,14 @@ func (e *engine) ClaimFittingActivityWait(ctx context.Context, ns, taskQueue, id
 	defer deadlineTimer.Stop()
 
 	wokenOnce := false
-	fallbackDelay := 250 * time.Millisecond
+	fallbackDelay := firstFallback
 
 	for {
 		if e.isSharedWithoutHealthyListen() {
 			e.actNotify.ScheduleDue(pStr, ns, taskQueue, fallbackDelay)
 			fallbackDelay = min(fallbackDelay*2, time.Second)
+		} else {
+			fallbackDelay = firstFallback
 		}
 		select {
 		case <-ctx.Done():
@@ -721,7 +728,6 @@ func (e *engine) ClaimFittingActivityWait(ctx context.Context, ns, taskQueue, id
 			return nil, false, nil
 		case <-w.ch:
 			wokenOnce = true
-			fallbackDelay = 250 * time.Millisecond
 			a, ok, nextDue, err = claim()
 			if err != nil {
 				if ctx.Err() != nil {
@@ -782,12 +788,14 @@ func (e *engine) ClaimNextActivityFair(ctx context.Context, ns, taskQueue, ident
 	deadlineTimer := time.NewTimer(wait)
 	defer deadlineTimer.Stop()
 	wokenOnce := false
-	fallbackDelay := 250 * time.Millisecond
+	fallbackDelay := firstFallback
 
 	for {
 		if e.isSharedWithoutHealthyListen() {
 			e.actNotify.ScheduleDue(fairPrincipalKey, ns, taskQueue, fallbackDelay)
 			fallbackDelay = min(fallbackDelay*2, time.Second)
+		} else {
+			fallbackDelay = firstFallback
 		}
 		select {
 		case <-ctx.Done():
@@ -803,7 +811,6 @@ func (e *engine) ClaimNextActivityFair(ctx context.Context, ns, taskQueue, ident
 			return Principal{}, nil, false, nil
 		case <-w.ch:
 			wokenOnce = true
-			fallbackDelay = 250 * time.Millisecond
 			p, a, ok, nextDue, err = e.claimNextActivityFairOnce(ctx, ns, taskQueue, identity, lease)
 			if err != nil {
 				if ctx.Err() != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"hanzo.ai/tasks/pkg/tasks/internal/dbtest"
+	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 )
 
 // eachStore runs body on an engine over files and on one over every shared database.
@@ -217,4 +218,56 @@ func TestAJobThatFitsIsFoundBehindManyThatDoNot(t *testing.T) {
 			t.Fatalf("got %+v, %v, asked about %d of %d", a, ok, asked, others+1)
 		}
 	})
+}
+
+// looks counts how often a worker asks the store what is ready.
+type looks struct {
+	backend
+	n int
+}
+
+func (l *looks) readyActivities(ctx context.Context, p Principal, ns, taskQueue string, limit int) ([]storepkg.ReadyActivity, int64, int64, error) {
+	l.n++
+	return l.backend.readyActivities(ctx, p, ns, taskQueue, limit)
+}
+
+func (l *looks) readyTenants(ctx context.Context, ns, taskQueue string) ([]storepkg.ReadyTenant, int64, int64, error) {
+	l.n++
+	return l.backend.readyTenants(ctx, ns, taskQueue)
+}
+
+// Without a listener a waiting worker looks again by itself, less and less often: in
+// three seconds at 0, 0.25, 0.75, 1.75 and 2.75.
+func TestAWaitWithoutAListenerLooksLessAndLessOften(t *testing.T) {
+	const wait = 3 * time.Second
+	for name, claim := range map[string]func(en *engine) (bool, error){
+		"fitting": func(en *engine) (bool, error) {
+			_, ok, err := en.ClaimFittingActivityWait(context.Background(), "default", "gpu", "mac", 0, wait, only("metal"))
+			return ok, err
+		},
+		"fair": func(en *engine) (bool, error) {
+			_, _, ok, err := en.ClaimNextActivityFair(context.Background(), "default", "empty", "mac", 0, wait)
+			return ok, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dbtest.Engines(t, func(t *testing.T, open dbtest.Open) {
+				pod, _ := podPair(t, open)
+				if !pod.en.isSharedWithoutHealthyListen() {
+					t.Fatal("this store has a listener")
+				}
+				pod.en.listenOnce.Do(func() {}) // and it gets none
+				send(t, pod.en, "job", "cuda")
+				l := &looks{backend: pod.en.store.be}
+				pod.en.store.be = l
+				if ok, err := claim(pod.en); ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				if l.n < 3 || l.n > 6 {
+					t.Fatalf("%d looks in %v", l.n, wait)
+				}
+			})
+		})
+	}
 }
