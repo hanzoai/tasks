@@ -61,10 +61,6 @@ type actStartedAttrs struct {
 	LeaseExpiry string `json:"leaseExpiry"`
 }
 
-type actHeartbeatAttrs struct {
-	Details any `json:"details"`
-}
-
 type actCompletedAttrs struct {
 	Identity string `json:"identity"`
 	Result   any    `json:"result"`
@@ -500,6 +496,7 @@ func buildClaimMutator(ns, identity string, lease time.Duration, out *Standalone
 		a.Identity = identity
 		a.NotBefore = ""
 		a.LastHeartbeatTime = nowStr
+		a.HeartbeatDetails = nil // the last claimant's words are not this one's
 		a.LeaseExpiry = leaseStr
 		a.LeaseEpoch = newEpoch
 		a.LeaseToken = newToken
@@ -1369,6 +1366,7 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 		}
 		nowNs := now.UnixNano()
 		a.LastHeartbeatTime = now.Format(time.RFC3339)
+		a.HeartbeatDetails = details
 		if a.Status == activityStateScheduled {
 			a.Status = activityStateStarted
 		}
@@ -1383,10 +1381,9 @@ func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details a
 		}
 		a.HistoryLength++
 		ev := typedHistoryEvent{
-			EventId:    a.HistoryLength,
-			EventTime:  a.LastHeartbeatTime,
-			EventType:  "ACTIVITY_TASK_HEARTBEAT",
-			Attributes: actHeartbeatAttrs{Details: details},
+			EventId:   a.HistoryLength,
+			EventTime: a.LastHeartbeatTime,
+			EventType: "ACTIVITY_TASK_HEARTBEAT",
 		}
 		actJSON, err := json.Marshal(&a)
 		if err != nil {

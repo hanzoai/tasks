@@ -172,6 +172,9 @@ type StandaloneActivity struct {
 	StartToCloseTimeout    string       `json:"startToCloseTimeout,omitempty"`
 	HeartbeatTimeout       string       `json:"heartbeatTimeout,omitempty"`
 	LastHeartbeatTime      string       `json:"lastHeartbeatTime,omitempty"`
+	// HeartbeatDetails is what the latest heartbeat said. Only the latest is
+	// kept, and only here: history records that a heartbeat happened.
+	HeartbeatDetails any `json:"heartbeatDetails,omitempty"`
 	// LeaseExpiry (RFC3339) is set when a worker claims the activity
 	// (ClaimNextActivity), refreshed on each heartbeat, and cleared when the
 	// lease is reaped. Empty ⇒ the activity is not lease-managed (e.g. a

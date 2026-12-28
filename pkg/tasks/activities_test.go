@@ -3,7 +3,9 @@
 package tasks
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -317,5 +319,27 @@ func TestHTTP_Deployments(t *testing.T) {
 				t.Fatalf("code=%d want %d", code, c.code)
 			}
 		})
+	}
+}
+
+func TestActivities_HeartbeatKeepsOnlyTheLatestDetails(t *testing.T) {
+	en, ns := engineFixture(t)
+	a, _ := en.StartActivity(ns, "act-d", "", TypeRef{Name: "T"}, "q", nil, nil, "", "", "", "", "", "")
+	for _, said := range []string{"first words", "latest words"} {
+		if err := en.HeartbeatActivity(ns, "act-d", a.Execution.RunId, said); err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+	}
+	got, _, _ := en.DescribeActivity(ns, "act-d", a.Execution.RunId)
+	if got.HeartbeatDetails != "latest words" {
+		t.Fatalf("HeartbeatDetails=%v", got.HeartbeatDetails)
+	}
+	events, _, err := en.GetActivityHistory(ns, "act-d", a.Execution.RunId, 0, 0, false)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	raw, _ := json.Marshal(events)
+	if strings.Contains(string(raw), "words") {
+		t.Fatalf("details went into history: %s", raw)
 	}
 }
