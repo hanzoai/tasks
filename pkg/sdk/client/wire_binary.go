@@ -131,7 +131,94 @@ const (
 	FieldCommandsPayload    = 8 // Bytes (binary-encoded command stream)
 	CommandsEnvelopeObjSize = 16
 	CommandsVersionBinary   = 2
+
+	// EventDelivery binary ZAP object (objectSize = 72)
+	// Shared by ZAP OpcodeDeliverEvent (0x00B5) and native binary WebSocket
+	// streaming on /v1/tasks/events (BinaryMessage, zero UTF-8 SSE framing).
+	FieldEventKind       = 0  // Bytes [0..7]
+	FieldEventOrgID      = 8  // Bytes [8..15]
+	FieldEventNamespace  = 16 // Bytes [16..23]
+	FieldEventWorkflowID = 24 // Bytes [24..31]
+	FieldEventRunID      = 32 // Bytes [32..39]
+	FieldEventScheduleID = 40 // Bytes [40..47]
+	FieldEventBatchID    = 48 // Bytes [48..55]
+	FieldEventAt         = 56 // Bytes [56..63]
+	FieldEventData       = 64 // Bytes [64..71]
+	EventObjectSize      = 72
 )
+
+// EventWSSubprotocol identifies the native binary ZAP event stream over
+// WebSocket (BinaryMessage frames carrying EncodeEventBinary payloads).
+const EventWSSubprotocol = "hanzo-tasks-zap-v1"
+
+// EventWire is the wire shape of an engine Event encoded as a native binary
+// ZAP frame (ZAP\x00 magic, FlagNativeBinary, OpcodeDeliverEvent).
+type EventWire struct {
+	Kind       string
+	OrgID      string
+	Namespace  string
+	WorkflowID string
+	RunID      string
+	ScheduleID string
+	BatchID    string
+	At         string
+	Data       []byte
+}
+
+// EncodeEventBinary encodes ev as a compact native binary ZAP frame stamped
+// with OpcodeDeliverEvent and FlagNativeBinary (zero UTF-8 SSE framing).
+func EncodeEventBinary(ev EventWire) []byte {
+	sz := EventObjectSize + len(ev.Kind) + len(ev.OrgID) + len(ev.Namespace) +
+		len(ev.WorkflowID) + len(ev.RunID) + len(ev.ScheduleID) +
+		len(ev.BatchID) + len(ev.At) + len(ev.Data) + 96
+	b := zap.NewBuilder(sz)
+	obj := b.StartObject(EventObjectSize)
+	setStringBytes(obj, FieldEventKind, ev.Kind)
+	setStringBytes(obj, FieldEventOrgID, ev.OrgID)
+	setStringBytes(obj, FieldEventNamespace, ev.Namespace)
+	setStringBytes(obj, FieldEventWorkflowID, ev.WorkflowID)
+	setStringBytes(obj, FieldEventRunID, ev.RunID)
+	setStringBytes(obj, FieldEventScheduleID, ev.ScheduleID)
+	setStringBytes(obj, FieldEventBatchID, ev.BatchID)
+	setStringBytes(obj, FieldEventAt, ev.At)
+	if len(ev.Data) > 0 {
+		obj.SetBytes(FieldEventData, ev.Data)
+	}
+	obj.FinishAsRoot()
+	return b.FinishWithFlags((OpcodeDeliverEvent << 8) | FlagNativeBinary)
+}
+
+// DecodeEventBinary decodes a native binary ZAP event frame emitted by
+// EncodeEventBinary.
+func DecodeEventBinary(frame []byte) (EventWire, error) {
+	if !isFramedZAP(frame) {
+		return EventWire{}, errors.New("hanzo/tasks/client: not a binary ZAP event frame")
+	}
+	msg, err := zap.Parse(frame)
+	if err != nil {
+		return EventWire{}, fmt.Errorf("hanzo/tasks/client: parse binary event frame: %w", err)
+	}
+	root := msg.Root()
+	if root.IsNull() {
+		return EventWire{}, errors.New("hanzo/tasks/client: empty binary event frame")
+	}
+	var dataCopy []byte
+	if raw := root.Bytes(FieldEventData); len(raw) > 0 {
+		dataCopy = make([]byte, len(raw))
+		copy(dataCopy, raw)
+	}
+	return EventWire{
+		Kind:       string(root.Bytes(FieldEventKind)),
+		OrgID:      string(root.Bytes(FieldEventOrgID)),
+		Namespace:  string(root.Bytes(FieldEventNamespace)),
+		WorkflowID: string(root.Bytes(FieldEventWorkflowID)),
+		RunID:      string(root.Bytes(FieldEventRunID)),
+		ScheduleID: string(root.Bytes(FieldEventScheduleID)),
+		BatchID:    string(root.Bytes(FieldEventBatchID)),
+		At:         string(root.Bytes(FieldEventAt)),
+		Data:       dataCopy,
+	}, nil
+}
 
 // IsFramedZAP reports whether body starts with the ZAP frame magic ("ZAP\x00").
 func IsFramedZAP(body []byte) bool {

@@ -65,9 +65,20 @@ func ParseZAPAddress(raw string, policyRequirePQ bool) (addr string, requirePQ b
 	}
 }
 
+// enforcePurePQNextProtos clears ALPN NextProtos on Pure-PQ ZAP TLS configs so
+// Pure Native Binary PQ ZAP runs directly over TLS 1.3 (ML-KEM-1024 + ML-DSA-65)
+// without negotiating HTTP/2 ("h2") or legacy "zap-stream/1".
+func enforcePurePQNextProtos(cfg *tls.Config) *tls.Config {
+	if cfg == nil {
+		return nil
+	}
+	cfg.NextProtos = nil
+	return cfg
+}
+
 // ResolveServerPQTLS returns the server-side Pure-PQ mTLS 1.3 *tls.Config
-// (TLS 1.3 + FIPS 203 MLKEM1024 + FIPS 204 ML-DSA-65 leaf/CA via
-// zap-proto.io/go/transport) for addr.
+// (TLS 1.3 + FIPS 203 MLKEM1024 + FIPS 204 ML-DSA-65 leaf/CA, NextProtos: nil
+// via zap-proto.io/go/transport) for addr.
 //
 // Unix domain sockets stay local kernel IPC (nil TLS). For TCP listeners:
 //  1. If explicit != nil, enforces NativePQServerConfig fail-closed.
@@ -81,14 +92,22 @@ func ResolveServerPQTLS(explicit *tls.Config, addr string, requirePQ bool) (*tls
 		return nil, nil
 	}
 	if explicit != nil {
-		return zaptransport.NativePQServerConfig(explicit)
+		cfg, err := zaptransport.NativePQServerConfig(explicit)
+		if err != nil {
+			return nil, err
+		}
+		return enforcePurePQNextProtos(cfg), nil
 	}
 	cfg, present, err := zaptransport.LoadDefaultPQTLSIfPresent()
 	if err != nil {
 		return nil, fmt.Errorf("hanzo/tasks: load server Pure-PQ TLS: %w", err)
 	}
 	if present {
-		return zaptransport.NativePQServerConfig(cfg)
+		pqCfg, err := zaptransport.NativePQServerConfig(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return enforcePurePQNextProtos(pqCfg), nil
 	}
 	if requirePQ || EnvRequirePQ() {
 		return nil, fmt.Errorf("hanzo/tasks: server Pure-PQ TLS bundle missing: %w", zaptransport.ErrPurePQRequired)
@@ -97,8 +116,8 @@ func ResolveServerPQTLS(explicit *tls.Config, addr string, requirePQ bool) (*tls
 }
 
 // ResolveClientPQTLS returns the client-side Pure-PQ mTLS 1.3 *tls.Config
-// (TLS 1.3 + FIPS 203 MLKEM1024 + FIPS 204 ML-DSA-65 leaf/CA via
-// zap-proto.io/go/transport) for addr.
+// (TLS 1.3 + FIPS 203 MLKEM1024 + FIPS 204 ML-DSA-65 leaf/CA, NextProtos: nil
+// via zap-proto.io/go/transport) for addr.
 //
 // Unix domain sockets stay local kernel IPC (nil TLS). For TCP dialers:
 //  1. If explicit != nil, enforces NativePQClientConfig fail-closed.
@@ -112,14 +131,22 @@ func ResolveClientPQTLS(explicit *tls.Config, addr string, requirePQ bool) (*tls
 		return nil, nil
 	}
 	if explicit != nil {
-		return zaptransport.NativePQClientConfig(explicit)
+		cfg, err := zaptransport.NativePQClientConfig(explicit)
+		if err != nil {
+			return nil, err
+		}
+		return enforcePurePQNextProtos(cfg), nil
 	}
 	cfg, present, err := zaptransport.LoadDefaultPQTLSIfPresent()
 	if err != nil {
 		return nil, fmt.Errorf("hanzo/tasks: load client Pure-PQ TLS: %w", err)
 	}
 	if present {
-		return zaptransport.NativePQClientConfig(cfg)
+		pqCfg, err := zaptransport.NativePQClientConfig(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return enforcePurePQNextProtos(pqCfg), nil
 	}
 	if requirePQ || EnvRequirePQ() {
 		return nil, fmt.Errorf("hanzo/tasks: client Pure-PQ TLS bundle missing: %w", zaptransport.ErrPurePQRequired)

@@ -1025,8 +1025,10 @@ func (e *Embedded) PausedTaskQueuesForOrg(org, ns string) ([]TaskQueuePause, err
 	return e.engine.As(Org(org)).ListPausedTaskQueues(ns)
 }
 
-// EventsHandler returns the SSE realtime stream of engine events.
-func (e *Embedded) EventsHandler() http.Handler { return e.sseHandler() }
+// EventsHandler returns the realtime stream of engine events: native binary
+// ZAP frames over WebSocket (BinaryMessage) for WS upgrades, with SSE
+// text/event-stream fallback for non-WS HTTP callers.
+func (e *Embedded) EventsHandler() http.Handler { return e.eventsHandler() }
 
 // HTTPHandler returns the browser-only JSON shim. Mirrors zapHandlers.
 // Per-request engine is scoped to the X-Org-Id written by pkg/auth from
@@ -2398,11 +2400,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 						if nsFilter != "" && ev.Namespace != "" && ev.Namespace != nsFilter {
 							continue
 						}
-						body, err := json.Marshal(ev)
-						if err != nil {
-							continue
-						}
-						if err := en.disp.send(from, client.OpcodeDeliverEvent, body); err != nil {
+						if err := en.disp.send(from, client.OpcodeDeliverEvent, encodeEventBinary(ev)); err != nil {
 							return
 						}
 					}

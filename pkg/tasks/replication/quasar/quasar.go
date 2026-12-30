@@ -18,6 +18,13 @@ import (
 	"hanzo.ai/tasks/pkg/tasks/replication"
 )
 
+// DefaultQuasarPort and DefaultQuasarAddr pin the canonical Pure-PQ binary ZAP
+// Quasar consensus listener (:9182; legacy :9181 and :2379 are retired).
+const (
+	DefaultQuasarPort = 9182
+	DefaultQuasarAddr = ":9182"
+)
+
 // Native binary ZAP field offsets for replication.Frame (zero JSON, zero base64).
 const (
 	replFieldSeq       = 0  // Uint64 [0..7]

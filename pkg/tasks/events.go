@@ -1,12 +1,15 @@
 // Copyright © 2026 Hanzo AI. MIT License.
 
-// Realtime event stream — Server-Sent Events for the Web UI.
+// Realtime event stream — native binary WebSocket + Pure-PQ ZAP push + SSE fallback.
 //
 // Every state-changing engine method emits an Event to the broker; HTTP
-// clients subscribe via GET /v1/tasks/events (text/event-stream) and
-// receive a live tail. The same event stream is reachable over the
-// canonical ZAP wire as opcode 0x00B1 once a streaming opcode is
-// added — until then SSE is the browser's only need.
+// clients subscribe via GET /v1/tasks/events:
+//   - WebSocket upgrades stream compact native binary ZAP frames
+//     (websocket.BinaryMessage, zero UTF-8 SSE serialization overhead).
+//   - Plain HTTP GET requests retain text/event-stream SSE for existing
+//     browser EventSource callers until switched.
+//   - Native Go/service callers subscribe over Pure-PQ ZAP (OpcodeSubscribeEvents
+//     0x0091 / OpcodeDeliverEvent 0x00B5 / OpcodeUnsubscribeEvents 0x0092).
 
 package tasks
 
@@ -19,7 +22,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/fasthttp/websocket"
+	"github.com/valyala/fasthttp"
 	"hanzo.ai/tasks/pkg/auth"
+	"hanzo.ai/tasks/pkg/sdk/client"
 )
 
 type Event struct {
@@ -114,8 +120,45 @@ func (b *broker) deliver(e Event) {
 	}
 }
 
-// eventHeaders are the four an event stream carries, in the order the browser
-// reads them. Both transports set exactly these before the first frame.
+// encodeEventBinary serializes ev into a compact native binary ZAP frame
+// (ZAP\x00 magic, FlagNativeBinary, OpcodeDeliverEvent) with zero UTF-8 SSE
+// framing overhead. Shared by binary WebSocket streaming and ZAP event push.
+func encodeEventBinary(ev Event) []byte {
+	var data []byte
+	if ev.Data != nil {
+		if b, err := json.Marshal(ev.Data); err == nil {
+			data = b
+		}
+	}
+	return client.EncodeEventBinary(client.EventWire{
+		Kind:       ev.Kind,
+		OrgID:      ev.OrgID,
+		Namespace:  ev.Namespace,
+		WorkflowID: ev.WorkflowID,
+		RunID:      ev.RunID,
+		ScheduleID: ev.ScheduleID,
+		BatchID:    ev.BatchID,
+		At:         ev.At,
+		Data:       data,
+	})
+}
+
+var eventsWSUpgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 4096,
+	Subprotocols:    []string{client.EventWSSubprotocol},
+	CheckOrigin:     func(*http.Request) bool { return true },
+}
+
+var eventsFastWSUpgrader = websocket.FastHTTPUpgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 4096,
+	Subprotocols:    []string{client.EventWSSubprotocol},
+	CheckOrigin:     func(*fasthttp.RequestCtx) bool { return true },
+}
+
+// eventHeaders are the four an SSE event stream carries, in the order the
+// browser reads them. Both transports set exactly these before the first frame.
 var eventHeaders = [][2]string{
 	{"Content-Type", "text/event-stream"},
 	{"Cache-Control", "no-cache"},
@@ -123,9 +166,24 @@ var eventHeaders = [][2]string{
 	{"X-Accel-Buffering", "no"},
 }
 
-// sseHandler streams Events as text/event-stream. Disconnects unsubscribe.
-func (e *Embedded) sseHandler() http.Handler {
+// eventsHandler serves GET /v1/tasks/events. WebSocket upgrade requests stream
+// compact native binary ZAP frames (BinaryMessage, zero UTF-8 SSE framing);
+// non-WS HTTP callers remain backwards-safe on text/event-stream SSE.
+func (e *Embedded) eventsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		org := auth.OrgID(r.Context())
+		if websocket.IsWebSocketUpgrade(r) {
+			// Subscribe before writing 101 Switching Protocols so events emitted
+			// immediately after the client handshake completes are never missed.
+			id, ch := e.engine.broker.subscribe()
+			conn, err := eventsWSUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				e.engine.broker.unsubscribe(id)
+				return
+			}
+			e.feedWS(r.Context(), org, conn, id, ch)
+			return
+		}
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			plain(http.StatusInternalServerError, "streaming unsupported").write(w)
@@ -134,8 +192,53 @@ func (e *Embedded) sseHandler() http.Handler {
 		for _, h := range eventHeaders {
 			w.Header().Set(h[0], h[1])
 		}
-		e.feed(r.Context(), auth.OrgID(r.Context()), w, func() error { flusher.Flush(); return nil })
+		e.feed(r.Context(), org, w, func() error { flusher.Flush(); return nil })
 	})
+}
+
+// feedWS streams Events over an upgraded WebSocket connection as compact native
+// binary ZAP frames (websocket.BinaryMessage). Owns unsubscribing id and closing
+// conn when ctx ends or the peer disconnects.
+func (e *Embedded) feedWS(ctx context.Context, org string, conn *websocket.Conn, id uint64, ch <-chan Event) {
+	defer e.engine.broker.unsubscribe(id)
+	defer conn.Close()
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Drain client control frames (close/ping/pong) so peer disconnects cancel
+	// streamCtx immediately without waiting for the next broker publish.
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Close the underlying net.Conn when streamCtx ends to unblock ReadMessage.
+	go func() {
+		<-streamCtx.Done()
+		_ = conn.Close()
+	}()
+
+	for {
+		select {
+		case <-streamCtx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if org != "" && ev.OrgID != org {
+				continue
+			}
+			if err := conn.WriteMessage(websocket.BinaryMessage, encodeEventBinary(ev)); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // feed writes the engine's event stream to w until ctx ends, the subscription

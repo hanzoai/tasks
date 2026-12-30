@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fasthttp/websocket"
 )
 
 // eventStubTransport supports server-pushed OpcodeDeliverEvent frames
@@ -72,6 +74,16 @@ func (s *eventStubTransport) pushEvent(ev Event) {
 	}
 	b, _ := json.Marshal(ev)
 	fn("tasks-server", b)
+}
+
+func (s *eventStubTransport) pushBinaryEvent(ev EventWire) {
+	s.mu.Lock()
+	fn := s.handlers[OpcodeDeliverEvent]
+	s.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	fn("tasks-server", EncodeEventBinary(ev))
 }
 
 func (s *eventStubTransport) Close() error {
@@ -194,5 +206,121 @@ func TestSubscribeEventsHTTPFallbackStillWorks(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for HTTP SSE event")
+	}
+}
+
+func TestClientSubscribeEventsOverSharedZAPBinaryFrame(t *testing.T) {
+	t.Parallel()
+	tr := newEventStubTransport()
+	c, err := Dial(Options{Namespace: "prod", Transport: tr})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := c.SubscribeEvents(ctx)
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+
+	tr.pushBinaryEvent(EventWire{
+		Kind:       "workflow.completed",
+		Namespace:  "prod",
+		WorkflowID: "wf-bin-zap",
+		RunID:      "run-9",
+		At:         "2026-12-30T20:00:00Z",
+		Data:       []byte(`{"ok":true}`),
+	})
+
+	select {
+	case got := <-ch:
+		if got.Kind != "workflow.completed" || got.WorkflowID != "wf-bin-zap" || got.RunID != "run-9" {
+			t.Fatalf("got %+v, want workflow.completed/wf-bin-zap/run-9", got)
+		}
+		m, ok := got.Data.(map[string]any)
+		if !ok || m["ok"] != true {
+			t.Fatalf("decoded Data = %#v, want map[ok:true]", got.Data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for binary ZAP event")
+	}
+}
+
+func TestSubscribeEventsBinaryWebSocketRoundTrip(t *testing.T) {
+	t.Parallel()
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{EventWSSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/tasks/events" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Decoy text/SSE frame MUST be ignored by binary WS reader.
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("data: {\"kind\":\"sse.ignored\"}\n\n"))
+		frame := EncodeEventBinary(EventWire{
+			Kind:       "workflow.started",
+			Namespace:  "default",
+			WorkflowID: "wf-ws-native",
+			RunID:      "run-ws",
+			At:         "2026-12-30T20:00:00Z",
+			Data:       []byte(`{"mode":"binary"}`),
+		})
+		_ = conn.WriteMessage(websocket.BinaryMessage, frame)
+		// Keep socket open until peer closes.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// Both http:// (defaults to WS binary when supported) and explicit ws://.
+	for _, addr := range []string{srv.URL, "ws://" + strings.TrimPrefix(srv.URL, "http://")} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ch, err := SubscribeEvents(ctx, addr)
+		if err != nil {
+			cancel()
+			t.Fatalf("SubscribeEvents(%q): %v", addr, err)
+		}
+		select {
+		case ev := <-ch:
+			if ev.Kind != "workflow.started" || ev.WorkflowID != "wf-ws-native" || ev.RunID != "run-ws" {
+				cancel()
+				t.Fatalf("addr %q got %+v, want workflow.started/wf-ws-native/run-ws", addr, ev)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("addr %q timed out waiting for binary WebSocket event", addr)
+		}
+		cancel()
+	}
+}
+
+func TestNormalizeEventsWSURL(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"http://127.0.0.1:7243":                 "ws://127.0.0.1:7243/v1/tasks/events",
+		"http://127.0.0.1:7243/":                "ws://127.0.0.1:7243/v1/tasks/events",
+		"https://tasks.hanzo.ai":                "wss://tasks.hanzo.ai/v1/tasks/events",
+		"http://127.0.0.1:7243/v1/tasks/events": "ws://127.0.0.1:7243/v1/tasks/events",
+		"ws://127.0.0.1:7243":                   "ws://127.0.0.1:7243/v1/tasks/events",
+		"wss://tasks.hanzo.ai/v1/tasks/events":  "wss://tasks.hanzo.ai/v1/tasks/events",
+		"https://api.hanzo.ai/edge/":            "wss://api.hanzo.ai/edge/v1/tasks/events",
+	}
+	for in, want := range cases {
+		got, err := normalizeEventsWSURL(in)
+		if err != nil || got != want {
+			t.Fatalf("normalizeEventsWSURL(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
 	}
 }

@@ -5,11 +5,13 @@
 // Default transport is Pure-PQ ZAP over the shared ZAP client connection
 // (OpcodeSubscribeEvents 0x0091, OpcodeDeliverEvent 0x00B5,
 // OpcodeUnsubscribeEvents 0x0092) — inheriting Pure-PQ mTLS 1.3
-// (MLKEM1024 + FIPS 204 ML-DSA-65) and IAM auth_token automatically with
-// zero plaintext HTTP port (:7243) required.
+// (MLKEM1024 + FIPS 204 ML-DSA-65, NextProtos: nil) and IAM auth_token
+// automatically with zero plaintext HTTP port (:7243) required.
 //
-// Explicit http:// or https:// URLs remain supported as an SSE fallback
-// for browser/HTTP gateways.
+// Explicit ws:// or wss:// URLs stream compact native binary ZAP frames over
+// WebSocket (BinaryMessage, zero UTF-8 SSE serialization overhead). Explicit
+// http:// or https:// URLs upgrade to binary WebSocket first when the server
+// supports it, falling back to SSE only for legacy non-WS servers.
 //
 // No gRPC. No protobuf. No upstream client.
 
@@ -22,9 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fasthttp/websocket"
 )
 
 // Event mirrors pkg/tasks.Event on the wire.
@@ -48,6 +53,39 @@ func (s *eventSub) close() {
 	s.closeOnce.Do(func() { close(s.ch) })
 }
 
+func decodeEventPayload(body []byte) (Event, error) {
+	if len(body) == 0 {
+		return Event{}, errors.New("hanzo/tasks/client: empty event payload")
+	}
+	if IsFramedZAP(body) {
+		ew, err := DecodeEventBinary(body)
+		if err != nil {
+			return Event{}, err
+		}
+		ev := Event{
+			Kind:       ew.Kind,
+			Namespace:  ew.Namespace,
+			WorkflowID: ew.WorkflowID,
+			RunID:      ew.RunID,
+			ScheduleID: ew.ScheduleID,
+			BatchID:    ew.BatchID,
+			At:         ew.At,
+		}
+		if len(ew.Data) > 0 {
+			var data any
+			if err := json.Unmarshal(ew.Data, &data); err == nil {
+				ev.Data = data
+			}
+		}
+		return ev, nil
+	}
+	var ev Event
+	if err := json.Unmarshal(body, &ev); err != nil {
+		return Event{}, err
+	}
+	return ev, nil
+}
+
 func (c *clientImpl) ensureEventHandlerLocked() {
 	if c.eventWired {
 		return
@@ -60,11 +98,8 @@ func (c *clientImpl) ensureEventHandlerLocked() {
 		c.eventClosedCh = make(chan struct{})
 	}
 	c.transport.Handle(OpcodeDeliverEvent, func(_ string, body []byte) {
-		if len(body) == 0 {
-			return
-		}
-		var ev Event
-		if err := json.Unmarshal(body, &ev); err != nil {
+		ev, err := decodeEventPayload(body)
+		if err != nil {
 			return
 		}
 		c.eventMu.Lock()
@@ -204,29 +239,126 @@ func SubscribeEventsWithOptions(ctx context.Context, opts Options) (<-chan Event
 // and returns a channel that yields decoded Events until ctx is canceled or
 // the connection drops.
 //
-// Transport selection (ZAP-first):
-//   - ZAP addresses (`zap+pq://host:port`, `zap+purepq://host:port`,
-//     `zap://host:port`, unix socket paths, or bare `host:port`) dial the
-//     native ZAP event stream (Pure-PQ mTLS 1.3 via ParseZAPAddress +
-//     ResolveClientPQTLS).
-//   - Explicit `http://` or `https://` URLs fall back to SSE on
-//     `/v1/tasks/events` for browser/HTTP gateway compatibility.
+// Transport selection (ZAP-first, binary-WebSocket for HTTP/WS):
+//   - ZAP addresses (`zap+pq://host:port`, `zap+purepq://host:port`, unix
+//     socket paths, or bare `host:port`) dial the native binary ZAP event
+//     stream (Pure-PQ mTLS 1.3 via ParseZAPAddress + ResolveClientPQTLS).
+//   - Explicit `ws://` or `wss://` URLs stream compact native binary ZAP
+//     frames over WebSocket (`BinaryMessage`, zero UTF-8 SSE framing).
+//   - Explicit `http://` or `https://` URLs default to native binary WebSocket
+//     streaming on `/v1/tasks/events` when the server supports it, falling back
+//     to SSE only for legacy non-WS servers.
 func SubscribeEvents(ctx context.Context, addr string) (<-chan Event, error) {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return nil, errors.New("hanzo/tasks/client.SubscribeEvents: addr required")
 	}
 	low := strings.ToLower(addr)
+	if strings.HasPrefix(low, "ws://") || strings.HasPrefix(low, "wss://") {
+		return SubscribeEventsWS(ctx, addr)
+	}
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
 		return subscribeEventsHTTP(ctx, addr)
 	}
 	return SubscribeEventsWithOptions(ctx, Options{Address: addr})
 }
 
-func subscribeEventsHTTP(ctx context.Context, httpAddr string) (<-chan Event, error) {
-	url := strings.TrimRight(httpAddr, "/") + "/v1/tasks/events"
+// SubscribeEventsWS opens a strict native binary WebSocket event stream on
+// `/v1/tasks/events`, decoding compact binary ZAP frames (`BinaryMessage`)
+// with zero UTF-8 SSE serialization overhead. Accepts `ws://`, `wss://`,
+// `http://`, or `https://` URLs.
+func SubscribeEventsWS(ctx context.Context, rawAddr string) (<-chan Event, error) {
+	wsURL, err := normalizeEventsWSURL(rawAddr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 10 * time.Second,
+		Subprotocols:     []string{EventWSSubprotocol},
+	}
+	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, err
+	}
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	out := make(chan Event, 64)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	go func() {
+		defer close(done)
+		defer close(out)
+		defer conn.Close()
+		for {
+			msgType, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if msgType != websocket.BinaryMessage {
+				continue
+			}
+			ev, err := decodeEventPayload(payload)
+			if err != nil {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case out <- ev:
+			}
+		}
+	}()
+	return out, nil
+}
+
+func normalizeEventsWSURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("hanzo/tasks/client.SubscribeEvents: invalid url %q: %w", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("hanzo/tasks/client.SubscribeEvents: unsupported websocket scheme %q", u.Scheme)
+	}
+	if !strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1/tasks/events") {
+		u.Path = strings.TrimRight(u.Path, "/") + "/v1/tasks/events"
+	}
+	return u.String(), nil
+}
+
+func subscribeEventsHTTP(ctx context.Context, httpAddr string) (<-chan Event, error) {
+	if ch, err := SubscribeEventsWS(ctx, httpAddr); err == nil {
+		return ch, nil
+	} else if !errors.Is(err, websocket.ErrBadHandshake) {
+		return nil, err
+	}
+	return subscribeEventsSSE(ctx, httpAddr)
+}
+
+func subscribeEventsSSE(ctx context.Context, httpAddr string) (<-chan Event, error) {
+	endpoint := strings.TrimRight(httpAddr, "/")
+	if !strings.HasSuffix(endpoint, "/v1/tasks/events") {
+		endpoint += "/v1/tasks/events"
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +371,7 @@ func subscribeEventsHTTP(ctx context.Context, httpAddr string) (<-chan Event, er
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("hanzo/tasks/client.SubscribeEvents: %s → %d", url, resp.StatusCode)
+		return nil, fmt.Errorf("hanzo/tasks/client.SubscribeEvents: %s → %d", endpoint, resp.StatusCode)
 	}
 
 	out := make(chan Event, 16)

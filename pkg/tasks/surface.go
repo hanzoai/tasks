@@ -15,12 +15,14 @@ package tasks
 
 import (
 	"bufio"
+	"context"
 	"html"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 
+	"github.com/fasthttp/websocket"
 	"hanzo.ai/tasks/pkg/auth"
 	"zap-proto.io/zip"
 )
@@ -291,15 +293,26 @@ func named(e *Embedded, fn func(rq call, en *engine, ns string) answer) zip.Hand
 	}
 }
 
-// tail streams the engine's event feed. It ends when the client stops reading
-// — a flush onto a closed connection reports it — which is how a feed with no
-// natural end unsubscribes.
+// tail streams the engine's event feed. WebSocket upgrade requests stream
+// compact native binary ZAP frames (BinaryMessage, zero UTF-8 SSE framing);
+// plain HTTP requests keep text/event-stream SSE for backwards safety.
 func (e *Embedded) tail(c *zip.Ctx) error {
+	ctx := c.Context()
+	org := auth.OrgID(ctx)
+	rc := c.Fiber().RequestCtx()
+	if websocket.FastHTTPIsWebSocketUpgrade(rc) {
+		id, ch := e.engine.broker.subscribe()
+		if err := eventsFastWSUpgrader.Upgrade(rc, func(conn *websocket.Conn) {
+			e.feedWS(context.Background(), org, conn, id, ch)
+		}); err != nil {
+			e.engine.broker.unsubscribe(id)
+			return err
+		}
+		return nil
+	}
 	for _, h := range eventHeaders {
 		c.SetHeader(h[0], h[1])
 	}
-	ctx := c.Context()
-	org := auth.OrgID(ctx)
 	return c.SendStreamWriter(func(w *bufio.Writer) { e.feed(ctx, org, w, w.Flush) })
 }
 
