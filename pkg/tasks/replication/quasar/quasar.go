@@ -19,10 +19,10 @@ import (
 )
 
 // DefaultQuasarPort and DefaultQuasarAddr pin the canonical Pure-PQ binary ZAP
-// Quasar consensus listener (:9182; legacy :9181 and :2379 are retired).
+// Quasar consensus listener (:9999; legacy :9182, :9181, and :2379 are retired).
 const (
-	DefaultQuasarPort = 9182
-	DefaultQuasarAddr = ":9182"
+	DefaultQuasarPort = 9999
+	DefaultQuasarAddr = ":9999"
 )
 
 // Native binary ZAP field offsets for replication.Frame (zero JSON, zero base64).

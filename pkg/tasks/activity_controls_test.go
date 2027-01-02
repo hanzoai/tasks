@@ -22,7 +22,7 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 		ActivityID: "job-low",
 		RunID:      "job-low",
 		Type:       TypeRef{Name: "hanzod.run"},
-		TaskQueue:  "gpu:dgx",
+		TaskQueue:  "gpu:gpu-node-1",
 		Priority:   10,
 	})
 	if err != nil {
@@ -32,7 +32,7 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 		ActivityID: "job-high",
 		RunID:      "job-high",
 		Type:       TypeRef{Name: "hanzod.run"},
-		TaskQueue:  "gpu:dgx",
+		TaskQueue:  "gpu:gpu-node-1",
 		Priority:   10,
 	})
 	if err != nil {
@@ -56,7 +56,7 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 		t.Fatalf("status=%s, want %s", paused.Status, activityStatePaused)
 	}
 
-	claimed, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:dgx", "dgx", 30*time.Second)
+	claimed, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNextActivity: ok=%v err=%v", ok, err)
 	}
@@ -69,7 +69,7 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 	if _, err := en.PauseActivity("gpu-jobs", claimed.Execution.WorkflowId, claimed.Execution.RunId, "preempt for p1", "z"); err != nil {
 		t.Fatalf("PauseActivity(started): %v", err)
 	}
-	hbErr := en.HeartbeatActivityFenced("gpu-jobs", claimed.Execution.WorkflowId, claimed.Execution.RunId, "tick", "dgx", claimed.LeaseEpoch, claimed.LeaseToken)
+	hbErr := en.HeartbeatActivityFenced("gpu-jobs", claimed.Execution.WorkflowId, claimed.Execution.RunId, "tick", "gpu-node-1", claimed.LeaseEpoch, claimed.LeaseToken)
 	if !errors.Is(hbErr, ErrActivityPaused) {
 		t.Fatalf("HeartbeatActivityFenced on paused = %v, want ErrActivityPaused", hbErr)
 	}
@@ -82,18 +82,18 @@ func TestActivityPriorityPauseResumeRetryAndWorkerDrain(t *testing.T) {
 		t.Fatalf("ResumeActivity(a2): %v", err)
 	}
 
-	// Worker-level pause blocks claims on gpu:dgx and queue:dgx.p* as well as shared claims by identity="dgx".
-	if _, err := en.PauseTaskQueue("gpu-jobs", "worker:dgx", true, "maintenance", "z"); err != nil {
-		t.Fatalf("PauseTaskQueue(worker:dgx): %v", err)
+	// Worker-level pause blocks claims on gpu:gpu-node-1 and queue:gpu-node-1.p* as well as shared claims by identity="gpu-node-1".
+	if _, err := en.PauseTaskQueue("gpu-jobs", "worker:gpu-node-1", true, "maintenance", "z"); err != nil {
+		t.Fatalf("PauseTaskQueue(worker:gpu-node-1): %v", err)
 	}
-	if _, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:dgx", "dgx", 30*time.Second); err != nil || ok {
+	if _, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second); err != nil || ok {
 		t.Fatalf("claim while worker paused: ok=%v err=%v, want false/nil", ok, err)
 	}
-	if _, err := en.PauseTaskQueue("gpu-jobs", "worker:dgx", false, "back online", "z"); err != nil {
-		t.Fatalf("ResumeTaskQueue(worker:dgx): %v", err)
+	if _, err := en.PauseTaskQueue("gpu-jobs", "worker:gpu-node-1", false, "back online", "z"); err != nil {
+		t.Fatalf("ResumeTaskQueue(worker:gpu-node-1): %v", err)
 	}
 
-	next, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:dgx", "dgx", 30*time.Second)
+	next, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("claim after resume: ok=%v err=%v", ok, err)
 	}
@@ -126,7 +126,7 @@ func TestActivityControlsHTTP(t *testing.T) {
 		"activityId":   "http-job-1",
 		"runId":        "http-job-1",
 		"activityType": map[string]string{"name": "hanzod.run"},
-		"taskQueue":    "queue:dgx.p3",
+		"taskQueue":    "queue:gpu-node-1.p3",
 		"priority":     25,
 	})
 	if code != 200 {
@@ -135,10 +135,10 @@ func TestActivityControlsHTTP(t *testing.T) {
 
 	code, body := httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces/gpu-jobs/activities/http-job-1/http-job-1/priority", map[string]any{
 		"priority":  100,
-		"taskQueue": "queue:dgx.p1",
+		"taskQueue": "queue:gpu-node-1.p1",
 		"reason":    "promote to p1",
 	})
-	if code != 200 || body["priority"] != float64(100) || body["taskQueue"] != "queue:dgx.p1" {
+	if code != 200 || body["priority"] != float64(100) || body["taskQueue"] != "queue:gpu-node-1.p1" {
 		t.Fatalf("priority update: code=%d body=%v", code, body)
 	}
 
@@ -162,7 +162,7 @@ func TestActivityControlsHTTP(t *testing.T) {
 		t.Fatalf("retry: code=%d body=%v", code, body)
 	}
 
-	code, body = httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces/gpu-jobs/task-queues/worker:dgx/pause", map[string]any{"reason": "drain"})
+	code, body = httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces/gpu-jobs/task-queues/worker:gpu-node-1/pause", map[string]any{"reason": "drain"})
 	if code != 200 || body["paused"] != true {
 		t.Fatalf("pause queue: code=%d body=%v", code, body)
 	}
@@ -170,7 +170,7 @@ func TestActivityControlsHTTP(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("list paused queues: code=%d body=%v", code, body)
 	}
-	code, body = httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces/gpu-jobs/task-queues/worker:dgx/resume", map[string]any{"reason": "resume"})
+	code, body = httpDo(t, h, http.MethodPost, "/v1/tasks/namespaces/gpu-jobs/task-queues/worker:gpu-node-1/resume", map[string]any{"reason": "resume"})
 	if code != 200 || body["paused"] != false {
 		t.Fatalf("resume queue: code=%d body=%v", code, body)
 	}

@@ -190,13 +190,13 @@ func TestReap_IgnoresUnclaimedPresence(t *testing.T) {
 func TestRelease_BusyDeferralAndNotBefore(t *testing.T) {
 	en, h := httpFixture(t)
 	base := "/v1/tasks/namespaces/default/activities"
-	a, err := en.StartActivity("default", "gpu-bench-1", "", TypeRef{Name: "research.bench"}, "gpu:dgx-hanzod", map[string]any{"benchmark": "arc"}, &RetryPolicy{MaximumAttempts: 2}, "", "", "60s", "30s", "", "")
+	a, err := en.StartActivity("default", "gpu-bench-1", "", TypeRef{Name: "research.bench"}, "gpu:gpu-node-1-worker", map[string]any{"benchmark": "arc"}, &RetryPolicy{MaximumAttempts: 2}, "", "", "60s", "30s", "", "")
 	if err != nil {
 		t.Fatalf("StartActivity: %v", err)
 	}
 	run := a.Execution.RunId
 
-	claimed, ok, err := en.ClaimNextActivity("default", "gpu:dgx-hanzod", "dgx-hanzod", 30*time.Second)
+	claimed, ok, err := en.ClaimNextActivity("default", "gpu:gpu-node-1-worker", "gpu-node-1-worker", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNextActivity: ok=%v err=%v", ok, err)
 	}
@@ -216,7 +216,7 @@ func TestRelease_BusyDeferralAndNotBefore(t *testing.T) {
 	// Owner releases with 1s busy deferral -> SCHEDULED, Attempt stays 1, DeferCount=1.
 	code, relOut := httpDo(t, h, "POST", base+"/gpu-bench-1/"+run+"/release", map[string]any{
 		"reason":       "active_research_run",
-		"identity":     "dgx-hanzod",
+		"identity":     "gpu-node-1-worker",
 		"delaySeconds": 1,
 	})
 	if code != 200 {
@@ -237,13 +237,13 @@ func TestRelease_BusyDeferralAndNotBefore(t *testing.T) {
 	}
 
 	// Immediate claim while NotBefore is in the future must skip it.
-	if _, ok, err := en.ClaimNextActivity("default", "gpu:dgx-hanzod", "dgx-hanzod", 30*time.Second); err != nil || ok {
+	if _, ok, err := en.ClaimNextActivity("default", "gpu:gpu-node-1-worker", "gpu-node-1-worker", 30*time.Second); err != nil || ok {
 		t.Fatalf("claimed before NotBefore elapsed: ok=%v err=%v", ok, err)
 	}
 
 	// Wait past the 1s NotBefore window -> claim succeeds on Attempt 1!
 	time.Sleep(1200 * time.Millisecond)
-	reclaimed, ok, err := en.ClaimNextActivity("default", "gpu:dgx-hanzod", "dgx-hanzod", 30*time.Second)
+	reclaimed, ok, err := en.ClaimNextActivity("default", "gpu:gpu-node-1-worker", "gpu-node-1-worker", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("reclaim after NotBefore: ok=%v err=%v", ok, err)
 	}
@@ -252,10 +252,10 @@ func TestRelease_BusyDeferralAndNotBefore(t *testing.T) {
 	}
 
 	// Zero-delay release makes the task immediately claimable by an idle peer.
-	if err := en.ReleaseActivity("default", "gpu-bench-1", run, "backend_mismatch", "dgx-hanzod", 0); err != nil {
+	if err := en.ReleaseActivity("default", "gpu-bench-1", run, "backend_mismatch", "gpu-node-1-worker", 0); err != nil {
 		t.Fatalf("zero-delay release: %v", err)
 	}
-	peer, ok, err := en.ClaimNextActivity("default", "gpu:dgx-hanzod", "mac-studio-hanzod", 30*time.Second)
+	peer, ok, err := en.ClaimNextActivity("default", "gpu:gpu-node-1-worker", "mac-studio-hanzod", 30*time.Second)
 	if err != nil || !ok || peer.Identity != "mac-studio-hanzod" || peer.DeferCount != 2 {
 		t.Fatalf("peer immediate claim failed: ok=%v err=%v peer=%+v", ok, err, peer)
 	}
@@ -343,8 +343,8 @@ func TestClaim_LongPollWakesImmediatelyOnScheduleAndRelease(t *testing.T) {
 	go func() {
 		t0 := time.Now()
 		code, out := httpDo(t, h, "POST", base+"/claim", map[string]any{
-			"taskQueue":    "gpu:dgx-hanzod",
-			"identity":     "dgx-hanzod",
+			"taskQueue":    "gpu:gpu-node-1-worker",
+			"identity":     "gpu-node-1-worker",
 			"leaseSeconds": 30,
 			"waitSeconds":  5,
 		})
@@ -353,7 +353,7 @@ func TestClaim_LongPollWakesImmediatelyOnScheduleAndRelease(t *testing.T) {
 
 	time.Sleep(15 * time.Millisecond)
 	tPush := time.Now()
-	a, err := en.StartActivity("default", "instant-1", "", TypeRef{Name: "hanzod.run"}, "gpu:dgx-hanzod", map[string]any{"ok": true}, nil, "", "", "", "30s", "", "")
+	a, err := en.StartActivity("default", "instant-1", "", TypeRef{Name: "hanzod.run"}, "gpu:gpu-node-1-worker", map[string]any{"ok": true}, nil, "", "", "", "30s", "", "")
 	if err != nil {
 		t.Fatalf("StartActivity: %v", err)
 	}
@@ -371,7 +371,7 @@ func TestClaim_LongPollWakesImmediatelyOnScheduleAndRelease(t *testing.T) {
 	ch2 := make(chan claimRes, 1)
 	go func() {
 		code, out := httpDo(t, h, "POST", base+"/claim", map[string]any{
-			"taskQueue":    "gpu:dgx-hanzod",
+			"taskQueue":    "gpu:gpu-node-1-worker",
 			"identity":     "evo-hanzod",
 			"leaseSeconds": 30,
 			"waitSeconds":  5,
@@ -380,7 +380,7 @@ func TestClaim_LongPollWakesImmediatelyOnScheduleAndRelease(t *testing.T) {
 	}()
 	time.Sleep(15 * time.Millisecond)
 	tRel := time.Now()
-	if err := en.ReleaseActivity("default", "instant-1", a.Execution.RunId, "yielding_to_peer", "dgx-hanzod", 0); err != nil {
+	if err := en.ReleaseActivity("default", "instant-1", a.Execution.RunId, "yielding_to_peer", "gpu-node-1-worker", 0); err != nil {
 		t.Fatalf("ReleaseActivity: %v", err)
 	}
 	res2 := <-ch2

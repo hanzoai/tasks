@@ -54,9 +54,9 @@ func BenchmarkWireActivityTaskDelivery(b *testing.B) {
 func BenchmarkWireSubscribeTasks(b *testing.B) {
 	req := SubscribeTasksWire{
 		Namespace:     "default",
-		TaskQueue:     "gpu:dgx",
+		TaskQueue:     "gpu:gpu-node-1",
 		TaskQueueKind: 1,
-		Identity:      "worker-dgx-01",
+		Identity:      "worker-gpu-01",
 		WorkerBuildID: "v1.53.23",
 		AuthToken:     "eyJhbGciOiJFZERTQSJ9.payload.signature",
 		SDKName:       "hanzo-go-sdk",
@@ -84,7 +84,7 @@ func BenchmarkWireCommandsBinary(b *testing.B) {
 			Kind:            1,
 			Seq:             i + 1,
 			ActivityType:    "ProcessChunkActivity",
-			TaskQueue:       "gpu:dgx",
+			TaskQueue:       "gpu:gpu-node-1",
 			Input:           []byte(`{"chunk":1,"size":4096}`),
 			StartToCloseMs:  60_000,
 			HeartbeatMs:     10_000,

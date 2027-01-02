@@ -138,7 +138,7 @@ func (e *engine) ListPausedTaskQueues(ns string) ([]TaskQueuePause, error) {
 }
 
 // UpdateActivityPriority atomically changes an active or paused activity's
-// priority (and optionally moves its taskQueue lane, e.g. queue:dgx.p3 -> queue:dgx.p1).
+// priority (and optionally moves its taskQueue lane, e.g. queue:gpu-node-1.p3 -> queue:gpu-node-1.p1).
 func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority int, taskQueue, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
 	taskQueue = strings.TrimSpace(taskQueue)

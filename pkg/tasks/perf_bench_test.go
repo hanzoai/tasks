@@ -29,7 +29,7 @@ func BenchmarkActivityLifecycle_Shared(b *testing.B) {
 		a, err := oe.StartActivityWithOptions("default", StartActivityOptions{
 			ActivityID:       id,
 			Type:             TypeRef{Name: "gpu.run"},
-			TaskQueue:        "gpu:dgx",
+			TaskQueue:        "gpu:gpu-node-1",
 			Input:            map[string]any{"job": i},
 			Priority:         10,
 			HeartbeatTimeout: "30s",
@@ -37,14 +37,14 @@ func BenchmarkActivityLifecycle_Shared(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		claimed, ok, err := oe.ClaimNextActivity("default", "gpu:dgx", "dgx", 30*time.Second)
+		claimed, ok, err := oe.ClaimNextActivity("default", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second)
 		if err != nil || !ok {
 			b.Fatalf("claim: ok=%v err=%v", ok, err)
 		}
-		if err := oe.HeartbeatActivityFenced("default", claimed.Execution.WorkflowId, claimed.Execution.RunId, "progress", "dgx", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
+		if err := oe.HeartbeatActivityFenced("default", claimed.Execution.WorkflowId, claimed.Execution.RunId, "progress", "gpu-node-1", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
 			b.Fatal(err)
 		}
-		if err := oe.CompleteActivityFenced("default", a.Execution.WorkflowId, a.Execution.RunId, "ok", "dgx", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
+		if err := oe.CompleteActivityFenced("default", a.Execution.WorkflowId, a.Execution.RunId, "ok", "gpu-node-1", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -72,7 +72,7 @@ func BenchmarkActivityLifecycle_Shard(b *testing.B) {
 		a, err := oe.StartActivityWithOptions("default", StartActivityOptions{
 			ActivityID:       id,
 			Type:             TypeRef{Name: "gpu.run"},
-			TaskQueue:        "gpu:dgx",
+			TaskQueue:        "gpu:gpu-node-1",
 			Input:            map[string]any{"job": i},
 			Priority:         10,
 			HeartbeatTimeout: "30s",
@@ -80,14 +80,14 @@ func BenchmarkActivityLifecycle_Shard(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		claimed, ok, err := oe.ClaimNextActivity("default", "gpu:dgx", "dgx", 30*time.Second)
+		claimed, ok, err := oe.ClaimNextActivity("default", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second)
 		if err != nil || !ok {
 			b.Fatalf("claim: ok=%v err=%v", ok, err)
 		}
-		if err := oe.HeartbeatActivityFenced("default", claimed.Execution.WorkflowId, claimed.Execution.RunId, "progress", "dgx", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
+		if err := oe.HeartbeatActivityFenced("default", claimed.Execution.WorkflowId, claimed.Execution.RunId, "progress", "gpu-node-1", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
 			b.Fatal(err)
 		}
-		if err := oe.CompleteActivityFenced("default", a.Execution.WorkflowId, a.Execution.RunId, "ok", "dgx", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
+		if err := oe.CompleteActivityFenced("default", a.Execution.WorkflowId, a.Execution.RunId, "ok", "gpu-node-1", claimed.LeaseEpoch, claimed.LeaseToken); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -269,7 +269,7 @@ func BenchmarkEmptyClaimProbe_Shared(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, ok, _, err := oe.claimNextActivityOnce(ctx, "default", "gpu:dgx", "dgx", 30*time.Second)
+		_, ok, _, err := oe.claimNextActivityOnce(ctx, "default", "gpu:gpu-node-1", "gpu-node-1", 30*time.Second)
 		if err != nil || ok {
 			b.Fatalf("empty claim: ok=%v err=%v", ok, err)
 		}

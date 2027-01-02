@@ -165,21 +165,21 @@ func TestQuasar_BinaryZAPWireFrame(t *testing.T) {
 	}
 }
 
-func TestQuasar_DefaultPort9182AndBinaryZAP(t *testing.T) {
-	if quasar.DefaultQuasarPort != 9182 {
-		t.Fatalf("DefaultQuasarPort = %d, want 9182", quasar.DefaultQuasarPort)
+func TestQuasar_DefaultPort9999AndBinaryZAP(t *testing.T) {
+	if quasar.DefaultQuasarPort != 9999 {
+		t.Fatalf("DefaultQuasarPort = %d, want 9999", quasar.DefaultQuasarPort)
 	}
-	if quasar.DefaultQuasarAddr != ":9182" {
-		t.Fatalf("DefaultQuasarAddr = %q, want :9182", quasar.DefaultQuasarAddr)
+	if quasar.DefaultQuasarAddr != ":9999" {
+		t.Fatalf("DefaultQuasarAddr = %q, want :9999", quasar.DefaultQuasarAddr)
 	}
 
 	hub := quasar.NewMemoryHub()
-	t1 := hub.Connect("127.0.0.1:9182")
-	t2 := hub.Connect("127.0.0.2:9182")
+	t1 := hub.Connect("127.0.0.1:9999")
+	t2 := hub.Connect("127.0.0.2:9999")
 
 	r1, err := quasar.NewQuasar(context.Background(), quasar.QuasarConfig{
-		NodeID:      "127.0.0.1:9182",
-		Validators:  []string{"127.0.0.1:9182"},
+		NodeID:      "127.0.0.1:9999",
+		Validators:  []string{"127.0.0.1:9999"},
 		Transport:   t1,
 		ProposeWait: time.Second,
 	})
@@ -189,8 +189,8 @@ func TestQuasar_DefaultPort9182AndBinaryZAP(t *testing.T) {
 	defer r1.Close()
 
 	r2, err := quasar.NewQuasar(context.Background(), quasar.QuasarConfig{
-		NodeID:      "127.0.0.2:9182",
-		Validators:  []string{"127.0.0.2:9182"},
+		NodeID:      "127.0.0.2:9999",
+		Validators:  []string{"127.0.0.2:9999"},
 		Transport:   t2,
 		ProposeWait: time.Second,
 	})
@@ -210,7 +210,7 @@ func TestQuasar_DefaultPort9182AndBinaryZAP(t *testing.T) {
 		Principal: "hanzo",
 		Namespace: "default",
 		Op:        "put",
-		Key:       "wf/default/quasar/9182",
+		Key:       "wf/default/quasar/9999",
 		Value:     wantVal,
 	})
 	if err != nil || dec != replication.DecisionAccept {
@@ -218,7 +218,7 @@ func TestQuasar_DefaultPort9182AndBinaryZAP(t *testing.T) {
 	}
 	select {
 	case got := <-gotCh:
-		if got.Principal != "hanzo" || got.Key != "wf/default/quasar/9182" || string(got.Value) != string(wantVal) {
+		if got.Principal != "hanzo" || got.Key != "wf/default/quasar/9999" || string(got.Value) != string(wantVal) {
 			t.Fatalf("replicated frame mismatch: got %+v", got)
 		}
 	case <-time.After(2 * time.Second):

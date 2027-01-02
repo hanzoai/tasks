@@ -298,7 +298,7 @@ func TestScheduleActivityActionFiresAndTriggers(t *testing.T) {
 		Spec:       ScheduleSpec{CronString: []string{"* * * * *"}},
 		Action: ScheduleAction{
 			ActivityType:           TypeRef{Name: "research.bench"},
-			TaskQueue:              "gpu:dgx-hanzod",
+			TaskQueue:              "gpu:gpu-node-1-worker",
 			Input:                  map[string]any{"benchmark": "hanzo-do", "command": "echo ok"},
 			RetryPolicy:            rp,
 			ScheduleToCloseTimeout: "600s",
@@ -318,7 +318,7 @@ func TestScheduleActivityActionFiresAndTriggers(t *testing.T) {
 		t.Fatalf("unexpected msgActionFailed on activity schedule: %v", fails)
 	}
 
-	claimed, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:dgx-hanzod", "dgx-hanzod", 30*time.Second)
+	claimed, ok, err := en.ClaimNextActivity("gpu-jobs", "gpu:gpu-node-1-worker", "gpu-node-1-worker", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNextActivity: ok=%v err=%v", ok, err)
 	}
