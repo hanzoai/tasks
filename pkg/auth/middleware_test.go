@@ -120,7 +120,7 @@ func TestRequireIdentity_ValidJWT_WritesHeaders(t *testing.T) {
 	v := NewValidator(JWTConfig{JWKSURL: js.URL, Issuer: "https://hanzo.id", TTL: time.Minute})
 
 	tok := signedToken(t, key, "kid-1",
-		iamClaims("acme", "user-123", "z@hanzo.ai", "acme-app", time.Now().Add(time.Hour)))
+		iamClaims("acme", "user-123", "user@example.com", "acme-app", time.Now().Add(time.Hour)))
 
 	var gotOrg, gotProject, gotUser, gotEmail string
 	var headerOrg, headerProject, headerUser, headerEmail string
@@ -149,10 +149,10 @@ func TestRequireIdentity_ValidJWT_WritesHeaders(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("want 200; got %d body=%q", rec.Code, rec.Body.String())
 	}
-	if gotOrg != "acme" || gotProject != "acme-app" || gotUser != "user-123" || gotEmail != "z@hanzo.ai" {
+	if gotOrg != "acme" || gotProject != "acme-app" || gotUser != "user-123" || gotEmail != "user@example.com" {
 		t.Fatalf("ctx mismatch: org=%q project=%q user=%q email=%q", gotOrg, gotProject, gotUser, gotEmail)
 	}
-	if headerOrg != "acme" || headerProject != "acme-app" || headerUser != "user-123" || headerEmail != "z@hanzo.ai" {
+	if headerOrg != "acme" || headerProject != "acme-app" || headerUser != "user-123" || headerEmail != "user@example.com" {
 		t.Fatalf("headers not written from JWT: org=%q project=%q user=%q email=%q", headerOrg, headerProject, headerUser, headerEmail)
 	}
 }
@@ -266,7 +266,7 @@ func TestRequireIdentity_StripsTheWholeEstateSet(t *testing.T) {
 	}
 	// An ordinary member: entitled to none of the authority headers.
 	req.Header.Set(HeaderAuthorization, "Bearer "+signedToken(t, key, "kid-1",
-		iamClaims("acme", "user-123", "z@hanzo.ai", "", time.Now().Add(time.Hour))))
+		iamClaims("acme", "user-123", "user@example.com", "", time.Now().Add(time.Hour))))
 
 	rec := httptest.NewRecorder()
 	RequireIdentity(v, true)(next).ServeHTTP(rec, req)
