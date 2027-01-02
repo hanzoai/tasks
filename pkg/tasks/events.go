@@ -246,16 +246,17 @@ func (e *Embedded) feedWS(ctx context.Context, org string, conn *websocket.Conn,
 // (embedded/dev); otherwise only events tagged with that tenant. flush pushes
 // each frame and reports a connection that can no longer take one.
 func (e *Embedded) feed(ctx context.Context, org string, w io.Writer, flush func() error) {
-	// Hello frame so clients know the stream is live.
+	id, ch := e.engine.broker.subscribe()
+	defer e.engine.broker.unsubscribe(id)
+
+	// The hello frame says the stream is live, so it is sent once it is: a client that
+	// has read it misses no event after it.
 	if _, err := io.WriteString(w, ": hanzo-tasks event stream\n\n"); err != nil {
 		return
 	}
 	if flush() != nil {
 		return
 	}
-
-	id, ch := e.engine.broker.subscribe()
-	defer e.engine.broker.unsubscribe(id)
 
 	for {
 		select {
