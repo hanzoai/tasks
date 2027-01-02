@@ -124,18 +124,36 @@ func (s *store) close() error {
 	return s.be.close()
 }
 
+// No call to the store waits for ever: a reply that was lost with its connection would
+// stop the scheduler, or hold a run, for the life of the process.
+const (
+	// opLimit bounds one operation. It is shorter than the term of a lock
+	// (timing.lock), so a holder whose write is lost lets go before a peer takes over.
+	opLimit = 15 * time.Second
+	// scanLimit bounds a walk over many rows.
+	scanLimit = 2 * time.Minute
+)
+
+func limited(limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), limit)
+}
+
 // put serializes v and writes it for the store's tenant.
 func (s *store) put(key string, v any) error {
 	body, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("store.put: marshal: %w", err)
 	}
-	return s.be.put(context.Background(), s.principal, key, body)
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return s.be.put(ctx, s.principal, key, body)
 }
 
 // get loads JSON at key into v. Returns false if missing.
 func (s *store) get(key string, v any) (bool, error) {
-	body, ok, err := s.be.get(context.Background(), s.principal, key)
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	body, ok, err := s.be.get(ctx, s.principal, key)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -147,20 +165,26 @@ func (s *store) get(key string, v any) (bool, error) {
 
 // del removes a key.
 func (s *store) del(key string) error {
-	return s.be.del(context.Background(), s.principal, key)
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return s.be.del(ctx, s.principal, key)
 }
 
 // list iterates entries with the given prefix in lexicographic order.
 // Cross-namespace scans (ns/, nx/) fan out across every shard the
 // org owns.
 func (s *store) list(prefix string, fn func(key string, body []byte) error) error {
-	return s.be.list(context.Background(), s.principal, prefix, fn)
+	ctx, cancel := limited(scanLimit)
+	defer cancel()
+	return s.be.list(ctx, s.principal, prefix, fn)
 }
 
 // scan walks one page of a single namespace's entries under prefix: at most
 // limit of them, after the key `after` (see storepkg.Shard.Scan).
 func (s *store) scan(prefix, after string, limit int, fn func(key string, body []byte) error) error {
-	return s.be.scan(context.Background(), s.principal, prefix, after, limit, fn)
+	ctx, cancel := limited(scanLimit)
+	defer cancel()
+	return s.be.scan(ctx, s.principal, prefix, after, limit, fn)
 }
 
 // reclaim gives ns's free pages back to the filesystem (see
@@ -174,12 +198,34 @@ func (s *store) reclaim(ns string, rebuild bool) error {
 // the owning principal alongside each entry so the caller can act through
 // that tenant's engine view (engine.as) and hit the right shard.
 func (s *store) listEveryTenant(prefix string, fn func(p Principal, key string, body []byte) error) error {
-	return s.be.every(context.Background(), prefix, fn)
+	ctx, cancel := limited(scanLimit)
+	defer cancel()
+	return s.be.every(ctx, prefix, fn)
 }
 
 // tenants lists every tenant that owns a row.
 func (s *store) tenants() ([]Principal, error) {
-	return s.be.tenants(context.Background())
+	ctx, cancel := limited(scanLimit)
+	defer cancel()
+	return s.be.tenants(ctx)
+}
+
+func (s *store) enqueueActivity(ns, idemKey string, build func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error)) (storepkg.ActivityEnqueueResult, error) {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return s.be.enqueueActivity(ctx, s.principal, ns, idemKey, build)
+}
+
+func (s *store) mutateActivity(ns, activityID, runID string, fn storepkg.ActivityMutator) ([]byte, *storepkg.ActivityWakeup, error) {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return s.be.mutateActivity(ctx, s.principal, ns, activityID, runID, fn)
+}
+
+func (s *store) hasPausedKey(ns, k1, k2, k3 string) bool {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return s.be.hasPausedKey(ctx, s.principal, ns, k1, k2, k3)
 }
 
 // files is the backend of one process: a SQLite file per (tenant, namespace).

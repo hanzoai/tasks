@@ -183,10 +183,15 @@ func buildHTTP(ns string, srv *tasks.Embedded, validator *edge.Verifier, require
 	mux := http.NewServeMux()
 
 	probe := func(w http.ResponseWriter, r *http.Request) {
+		status := "ok"
 		w.Header().Set("Content-Type", "application/json")
+		if err := srv.Health(); err != nil {
+			status = err.Error()
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"service":   "tasks",
-			"status":    "ok",
+			"status":    status,
 			"namespace": ns,
 		})
 	}

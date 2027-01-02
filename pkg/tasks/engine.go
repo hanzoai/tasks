@@ -77,6 +77,7 @@ type engine struct {
 	fails *failTracker
 	// schedWake wakes runScheduler immediately when schedules or cancel marks change.
 	schedWake  chan struct{}
+	due        *atomic.Int64 // when the scheduler next has to run (unix ns), set by a sweep that read every schedule
 	actNotify  *activityNotifier
 	fair       *fairTenantTracker
 	listenOnce *sync.Once
@@ -98,12 +99,26 @@ func newEngine(s *store) *engine {
 		log:        slog.Default(),
 		fails:      newFailTracker(failReportThrottle),
 		schedWake:  make(chan struct{}, 1),
+		due:        new(atomic.Int64),
 		actNotify:  newActivityNotifier(defaultMaxActivityWaiters),
 		fair:       newFairTenantTracker(),
 		listenOnce: new(sync.Once),
 		knownNS:    new(sync.Map),
 	}
+	en.due.Store(time.Now().UnixNano())
 	return en
+}
+
+// lateLimit is how far past its due time the scheduler may be before it counts as
+// stopped. A sweep takes well under a second.
+const lateLimit = time.Minute
+
+// health reports a scheduler that does not run: schedules are due and none fires.
+func (e *engine) health() error {
+	if late := time.Since(time.Unix(0, e.due.Load())); late > lateLimit {
+		return fmt.Errorf("tasks: no schedule fires, the scheduler is %s late", late.Round(time.Second))
+	}
+	return nil
 }
 
 // ensureActivityListener lazily starts the single PostgreSQL LISTEN
@@ -139,7 +154,7 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce, knownNS: e.knownNS}
+	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, due: e.due, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce, knownNS: e.knownNS}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
@@ -2009,6 +2024,11 @@ func (e *engine) sweepOnceNext() time.Time {
 		}
 	} else {
 		e.fails.ok(sweepAllKey)
+		due := nextDue
+		if due.IsZero() {
+			due = time.Now().Add(maxIdleSweep)
+		}
+		e.due.Store(due.UnixNano())
 	}
 	if !e.cl.lead("sweep") {
 		return nextDue
@@ -2104,6 +2124,7 @@ func (e *engine) sweepSchedulesNext() (time.Time, error) {
 		// activities have no push subscription on any replica, so they fire
 		// immediately via their replica-locked idempotency key.
 		if !isActivity && e.cl.shared() && !e.serves(s.Namespace, s.Action.TaskQueue, kindWorkflow) && now.Sub(d.tick) < 3*e.sweep {
+			consider(d.tick.Add(3 * e.sweep))
 			continue
 		}
 		tick := d.tick.UTC().Format(time.RFC3339)

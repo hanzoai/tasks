@@ -3,7 +3,6 @@
 package tasks
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -67,7 +66,7 @@ func (e *engine) isTaskQueuePaused(ns, taskQueue, identity string) bool {
 	if k1 == "" && k2 == "" && k3 == "" {
 		return false
 	}
-	return e.store.be.hasPausedKey(context.Background(), e.principal, ns, k1, k2, k3)
+	return e.store.hasPausedKey(ns, k1, k2, k3)
 }
 
 // IsTaskQueuePaused checks whether taskQueue in ns is paused.
@@ -143,7 +142,7 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 	ns = normalizeNamespace(ns)
 	taskQueue = strings.TrimSpace(taskQueue)
 	var out StandaloneActivity
-	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, wakeup, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -238,7 +237,7 @@ func (e *engine) UpdateActivityPriority(ns, activityID, runID string, priority i
 func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
 	var out StandaloneActivity
-	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, _, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -293,7 +292,7 @@ func (e *engine) PauseActivity(ns, activityID, runID, reason, identity string) (
 func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
 	var out StandaloneActivity
-	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, wakeup, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -366,7 +365,7 @@ func (e *engine) ResumeActivity(ns, activityID, runID, reason, identity string) 
 func (e *engine) RetryActivity(ns, activityID, runID, reason, identity string) (*StandaloneActivity, error) {
 	ns = normalizeNamespace(ns)
 	var out StandaloneActivity
-	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, _ *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, wakeup, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, _ *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err

@@ -215,6 +215,7 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 	// The background sweepers have no caller to return an error to, so the
 	// host's logger is the only way their failures reach anyone.
 	en.log = cfg.Logger
+	en.disp.log = cfg.Logger
 	tm := defaultTiming
 	if cfg.timing != nil {
 		tm = *cfg.timing
@@ -816,6 +817,10 @@ func (e *Embedded) ClusterHandler() http.Handler {
 	})
 	return mux
 }
+
+// Health is nil while the engine does its work. It says what is wrong when its
+// schedules are due and do not fire.
+func (e *Embedded) Health() error { return e.engine.health() }
 
 func (e *Embedded) clusterStatus(rq call) answer {
 	if rq.method != http.MethodGet {
@@ -2400,7 +2405,7 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 						if nsFilter != "" && ev.Namespace != "" && ev.Namespace != nsFilter {
 							continue
 						}
-						if err := en.disp.send(from, client.OpcodeDeliverEvent, encodeEventBinary(ev)); err != nil {
+						if err := en.disp.push(from, client.OpcodeDeliverEvent, encodeEventBinary(ev)); err != nil {
 							return
 						}
 					}
@@ -2421,7 +2426,10 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 			}
 			return map[string]bool{"ok": true}, 200, ""
 		}),
-		opHealth: wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
+		opHealth: wrap(func(en *engine, _ map[string]any) (any, uint32, string) {
+			if err := en.health(); err != nil {
+				return nil, 503, err.Error()
+			}
 			return map[string]any{"service": "tasks", "status": "ok", "namespace": defaultNS}, 200, ""
 		}),
 		opListNamespaces: wrap(func(en *engine, _ map[string]any) (any, uint32, string) {

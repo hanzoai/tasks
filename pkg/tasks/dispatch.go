@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -35,9 +37,15 @@ type dispatcher struct {
 	mu sync.Mutex
 
 	// send pushes opcode+body to peerID. Wired by Embed at boot to
-	// the underlying zap.Node.Send. Returning an error removes the
-	// failing subscription on the next operation.
+	// the underlying zap.Node.Send. It may block for as long as the worker
+	// does not read, so it is called through push alone, never under mu.
 	send func(peerID string, opcode uint16, body []byte) error
+	// limit is how long a push waits for a worker to take a task.
+	limit time.Duration
+	log   *slog.Logger
+	// stalled[peerID] → pushes the worker has not taken within limit. A stalled
+	// worker is passed over until it has taken them.
+	stalled map[string]int
 
 	// secret signs task tokens. Random per-process; tokens issued
 	// before a restart are rejected (the worker simply re-subscribes).
@@ -55,8 +63,7 @@ type dispatcher struct {
 
 	// pending queues: task waiting to be claimed when a subscriber
 	// arrives. FIFO per key.
-	pendingWF  map[subKey][]*pendingWorkflowTask
-	pendingAct map[subKey][]*pendingActivityTask
+	pending map[subKey][]delivery
 
 	// inflight tasks indexed by token (for Respond*).
 	wfByToken  map[string]*pendingWorkflowTask
@@ -93,6 +100,19 @@ type subscription struct {
 	key    subKey
 }
 
+// delivery is a task as it is handed to a worker.
+type delivery interface {
+	frame() (opcode uint16, body []byte)
+}
+
+func (t *pendingWorkflowTask) frame() (uint16, []byte) {
+	return OpcodeDeliverWorkflowTask, encodeWorkflowTaskDelivery(t)
+}
+
+func (t *pendingActivityTask) frame() (uint16, []byte) {
+	return OpcodeDeliverActivityTask, encodeActivityTaskDelivery(t)
+}
+
 type pendingWorkflowTask struct {
 	token        []byte
 	tokenStr     string
@@ -105,27 +125,29 @@ type pendingWorkflowTask struct {
 	input        []byte
 	epoch        int64 // which hand-out of the run's decision this is (wfTask.Epoch)
 	scheduledAt  time.Time
-	workerPeer   string // set on delivery
 }
 
 type pendingActivityTask struct {
-	token            []byte
-	tokenStr         string
-	principal        Principal
-	ns               string
-	queue            string
-	activityID       string
-	activityType     string
-	input            []byte
-	workflowID       string
-	runID            string
-	seq              int   // workflow command sequence number of this activity
-	epoch            int64 // which hand-out of the activity this is (workflowActivity.Epoch)
-	startToCloseMs   int64
-	heartbeatMs      int64
-	scheduledAt      time.Time
-	dispatchedToPeer string // worker handling the activity
+	token          []byte
+	tokenStr       string
+	principal      Principal
+	ns             string
+	queue          string
+	activityID     string
+	activityType   string
+	input          []byte
+	workflowID     string
+	runID          string
+	seq            int   // workflow command sequence number of this activity
+	epoch          int64 // which hand-out of the activity this is (workflowActivity.Epoch)
+	startToCloseMs int64
+	heartbeatMs    int64
+	scheduledAt    time.Time
 }
+
+// pushLimit is how long a worker may take to accept one task. Accepting is reading a
+// frame, not doing the work, so a worker that needs longer is not reading at all.
+const pushLimit = 5 * time.Second
 
 func newDispatcher() *dispatcher {
 	d := &dispatcher{
@@ -133,8 +155,10 @@ func newDispatcher() *dispatcher {
 		subByID:    make(map[string]*subscription),
 		byPeer:     make(map[string][]*subscription),
 		rrIdx:      make(map[subKey]int),
-		pendingWF:  make(map[subKey][]*pendingWorkflowTask),
-		pendingAct: make(map[subKey][]*pendingActivityTask),
+		limit:      pushLimit,
+		log:        slog.Default(),
+		stalled:    make(map[string]int),
+		pending:    make(map[subKey][]delivery),
 		wfByToken:  make(map[string]*pendingWorkflowTask),
 		actByToken: make(map[string]*pendingActivityTask),
 		queries:    make(map[string]*pendingQuery),
@@ -237,10 +261,8 @@ func (d *dispatcher) Subscribe(peerID, ns, queue string, kind taskKind) (string,
 	if peerID == "" || ns == "" || queue == "" {
 		return "", fmt.Errorf("subscribe requires peerID, namespace, queue")
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	sub := &subscription{id: newRandID(), peerID: peerID, key: subKey{ns, queue, kind}}
+	d.mu.Lock()
 	d.subs[sub.key] = append(d.subs[sub.key], sub)
 	d.subByID[sub.id] = sub
 	d.byPeer[peerID] = append(d.byPeer[peerID], sub)
@@ -249,8 +271,8 @@ func (d *dispatcher) Subscribe(peerID, ns, queue string, kind taskKind) (string,
 		fmt.Fprintf(os.Stderr, "DISPATCH subscribe peer=%s ns=%s queue=%s kind=%d sub_id=%s subs_total=%d\n", peerID, ns, queue, kind, sub.id, len(d.subs[sub.key]))
 	}
 	d.subVer.Add(1)
-	// Drain any pending tasks for this key.
-	d.drainLocked(sub)
+	d.mu.Unlock()
+	d.drain(sub.key)
 	return sub.id, nil
 }
 
@@ -298,16 +320,18 @@ func (d *dispatcher) RemovePeer(peerID string) {
 	delete(d.byPeer, peerID)
 }
 
-// pickLocked returns the next subscriber for key in round-robin order,
-// or nil if none subscribed. Caller holds d.mu.
+// pickLocked returns the next subscriber for key in round-robin order that takes
+// tasks, or nil if there is none. Caller holds d.mu.
 func (d *dispatcher) pickLocked(key subKey) *subscription {
 	list := d.subs[key]
-	if len(list) == 0 {
-		return nil
+	for range list {
+		i := d.rrIdx[key] % len(list)
+		d.rrIdx[key] = (i + 1) % len(list)
+		if d.stalled[list[i].peerID] == 0 {
+			return list[i]
+		}
 	}
-	i := d.rrIdx[key] % len(list)
-	d.rrIdx[key] = (i + 1) % len(list)
-	return list[i]
+	return nil
 }
 
 // removeSubLocked drops a single subscription from subs+byPeer. Used to prune a
@@ -340,79 +364,102 @@ func (d *dispatcher) removeSubLocked(sub *subscription) {
 	}
 }
 
-// deliverWFLocked tries subscribers for key in round-robin order, pruning any
-// whose peer the transport can no longer reach (a Send error means the worker
-// disconnected and its subscription leaked — there is no zap disconnect hook),
-// until one accepts the task. Returns true once delivered, false when no live
-// subscriber remains (the caller then queues the task). Caller holds d.mu.
-func (d *dispatcher) deliverWFLocked(key subKey, t *pendingWorkflowTask) bool {
+// errStalled is a push the worker did not take within the limit. It may still take it
+// later, so the task can reach two workers: the first answer uses up its token.
+var errStalled = errors.New("tasks: the worker does not read")
+
+// push sends one frame to peerID and waits for it no longer than the limit. Caller does
+// not hold d.mu.
+func (d *dispatcher) push(peerID string, opcode uint16, body []byte) error {
+	done := make(chan error, 1)
+	go func() { done <- d.send(peerID, opcode, body) }()
+	t := time.NewTimer(d.limit)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+	}
+	d.mu.Lock()
+	d.stalled[peerID]++
+	d.mu.Unlock()
+	d.log.Warn("tasks: a worker does not read; its work goes to others until it does", "peer", peerID, "limit", d.limit)
+	go func() { d.resume(peerID, <-done) }()
+	return errStalled
+}
+
+// resume ends one stall of peerID: the frame it was stuck on was taken (err nil), and
+// the worker gets tasks again, or its connection is gone.
+func (d *dispatcher) resume(peerID string, err error) {
+	d.mu.Lock()
+	if d.stalled[peerID]--; d.stalled[peerID] <= 0 {
+		delete(d.stalled, peerID)
+	}
+	var keys []subKey
+	for _, s := range d.byPeer[peerID] {
+		keys = append(keys, s.key)
+	}
+	d.mu.Unlock()
+	if err != nil {
+		d.RemovePeer(peerID)
+		return
+	}
+	d.subVer.Add(1)
+	d.log.Info("tasks: a worker reads again", "peer", peerID)
+	for _, k := range keys {
+		d.drain(k)
+	}
+}
+
+// enqueue queues t under key and hands out what the queue holds.
+func (d *dispatcher) enqueue(key subKey, t delivery) {
+	d.mu.Lock()
+	d.pending[key] = append(d.pending[key], t)
+	d.mu.Unlock()
+	d.drain(key)
+}
+
+// drain hands the tasks queued under key to its subscribers, oldest first and in
+// round-robin order, until none is left or no subscriber takes one. A task leaves the
+// queue only for a subscriber that is there, and returns to its head when the push
+// fails. A subscriber whose push fails for any reason but a stall is removed: its
+// connection is gone, and the transport has no hook that says so.
+// Caller does not hold d.mu.
+func (d *dispatcher) drain(key subKey) {
 	for {
+		d.mu.Lock()
+		q := d.pending[key]
+		if len(q) == 0 {
+			delete(d.pending, key)
+			d.mu.Unlock()
+			return
+		}
 		sub := d.pickLocked(key)
 		if sub == nil {
-			return false
+			d.mu.Unlock()
+			return
 		}
-		t.workerPeer = sub.peerID
+		t := q[0]
+		q[0] = nil
+		d.pending[key] = q[1:]
+		d.mu.Unlock()
 		if d.send == nil {
-			return true // no transport (tests): treat as delivered
+			continue // no transport (tests): treat as delivered
 		}
-		err := d.send(sub.peerID, OpcodeDeliverWorkflowTask, encodeWorkflowTaskDelivery(t))
+		opcode, body := t.frame()
+		err := d.push(sub.peerID, opcode, body)
 		if dispatcherTrace {
-			fmt.Fprintf(os.Stderr, "DISPATCH delivered_workflow peer=%s err=%v\n", sub.peerID, err)
+			fmt.Fprintf(os.Stderr, "DISPATCH delivered opcode=%#x peer=%s err=%v\n", opcode, sub.peerID, err)
 		}
 		if err == nil {
-			return true
+			continue
 		}
-		d.removeSubLocked(sub) // dead/absent peer — prune and try the next
-	}
-}
-
-// deliverActLocked is the activity-task twin of deliverWFLocked.
-func (d *dispatcher) deliverActLocked(key subKey, t *pendingActivityTask) bool {
-	for {
-		sub := d.pickLocked(key)
-		if sub == nil {
-			return false
+		d.mu.Lock()
+		if !errors.Is(err, errStalled) {
+			d.removeSubLocked(sub)
 		}
-		t.dispatchedToPeer = sub.peerID
-		if d.send == nil {
-			return true
-		}
-		err := d.send(sub.peerID, OpcodeDeliverActivityTask, encodeActivityTaskDelivery(t))
-		if err == nil {
-			return true
-		}
-		d.removeSubLocked(sub)
-	}
-}
-
-// drainLocked delivers any tasks queued under sub.key to sub. Caller
-// holds d.mu.
-func (d *dispatcher) drainLocked(sub *subscription) {
-	key := sub.key
-	if key.kind == kindWorkflow {
-		q := d.pendingWF[key]
-		for len(q) > 0 {
-			t := q[0]
-			if !d.deliverWFLocked(key, t) {
-				d.pendingWF[key] = q
-				return // no live subscriber — leave the backlog queued
-			}
-			q[0] = nil
-			q = q[1:]
-		}
-		delete(d.pendingWF, key)
-	} else {
-		q := d.pendingAct[key]
-		for len(q) > 0 {
-			t := q[0]
-			if !d.deliverActLocked(key, t) {
-				d.pendingAct[key] = q
-				return
-			}
-			q[0] = nil
-			q = q[1:]
-		}
-		delete(d.pendingAct, key)
+		d.pending[key] = append([]delivery{t}, d.pending[key]...)
+		d.mu.Unlock()
 	}
 }
 
@@ -421,9 +468,6 @@ func (d *dispatcher) drainLocked(sub *subscription) {
 // EnqueueWorkflowTask creates a workflow task, mints its token, and
 // either delivers it to a subscribed peer or queues it for later.
 func (d *dispatcher) EnqueueWorkflowTask(principal Principal, ns, queue, workflowID, runID, workflowType string, epoch int64, input []byte) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	t := &pendingWorkflowTask{
 		principal:    principal,
 		ns:           ns,
@@ -437,16 +481,10 @@ func (d *dispatcher) EnqueueWorkflowTask(principal Principal, ns, queue, workflo
 	}
 	t.token = d.mintToken3("wf", workflowID, runID)
 	t.tokenStr = string(t.token)
+	d.mu.Lock()
 	d.wfByToken[t.tokenStr] = t
-
-	key := subKey{ns, queue, kindWorkflow}
-	if dispatcherTrace {
-		fmt.Fprintf(os.Stderr, "DISPATCH enqueue_workflow ns=%s queue=%s wf=%s subs_for_key=%d\n", ns, queue, workflowID, len(d.subs[key]))
-	}
-	if d.deliverWFLocked(key, t) {
-		return
-	}
-	d.pendingWF[key] = append(d.pendingWF[key], t)
+	d.mu.Unlock()
+	d.enqueue(subKey{ns, queue, kindWorkflow}, t)
 }
 
 // DispatchActivity delivers the activity task for (ns, wf, run, seq) to a
@@ -456,9 +494,6 @@ func (d *dispatcher) EnqueueWorkflowTask(principal Principal, ns, queue, workflo
 // for (run, seq); the token is unique per dispatch so a re-dispatch (retry
 // / recovery) does not collide with a stale token.
 func (d *dispatcher) DispatchActivity(principal Principal, ns, queue, workflowID, runID string, seq int, epoch int64, activityID, activityType string, input []byte, startToCloseMs, heartbeatMs int64) []byte {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	t := &pendingActivityTask{
 		principal:      principal,
 		ns:             ns,
@@ -476,12 +511,10 @@ func (d *dispatcher) DispatchActivity(principal Principal, ns, queue, workflowID
 	}
 	t.token = d.mintToken3("act", activityID, "")
 	t.tokenStr = string(t.token)
+	d.mu.Lock()
 	d.actByToken[t.tokenStr] = t
-
-	key := subKey{ns, queue, kindActivity}
-	if !d.deliverActLocked(key, t) {
-		d.pendingAct[key] = append(d.pendingAct[key], t)
-	}
+	d.mu.Unlock()
+	d.enqueue(subKey{ns, queue, kindActivity}, t)
 	return t.token
 }
 
@@ -590,10 +623,14 @@ var ErrNoWorkersSubscribed = fmt.Errorf("no workers subscribed to task queue")
 // number of peers notified. Caller holds no engine lock.
 func (d *dispatcher) PushCancelRequest(ns, queue, workflowID, runID, reason, identity string) int {
 	d.mu.Lock()
-	subs := append([]*subscription(nil), d.subs[subKey{ns, queue, kindWorkflow}]...)
-	send := d.send
+	var peers []string
+	for _, s := range d.subs[subKey{ns, queue, kindWorkflow}] {
+		if d.stalled[s.peerID] == 0 {
+			peers = append(peers, s.peerID)
+		}
+	}
 	d.mu.Unlock()
-	if send == nil || len(subs) == 0 {
+	if d.send == nil || len(peers) == 0 {
 		return 0
 	}
 	body := client.EncodeCancelRequestDelivery(OpcodeDeliverCancelRequest, client.CancelRequestDelivery{
@@ -604,19 +641,24 @@ func (d *dispatcher) PushCancelRequest(ns, queue, workflowID, runID, reason, ide
 		Identity:   identity,
 	})
 	n := 0
-	for _, s := range subs {
-		if err := send(s.peerID, OpcodeDeliverCancelRequest, body); err == nil {
+	for _, p := range peers {
+		if err := d.push(p, OpcodeDeliverCancelRequest, body); err == nil {
 			n++
 		}
 	}
 	return n
 }
 
-// HasSubscribers reports whether any worker is subscribed to (ns, queue, kind).
+// HasSubscribers reports whether any worker takes tasks of (ns, queue, kind).
 func (d *dispatcher) HasSubscribers(ns, queue string, kind taskKind) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.subs[subKey{ns, queue, kind}]) > 0
+	for _, s := range d.subs[subKey{ns, queue, kind}] {
+		if d.stalled[s.peerID] == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ── query push / respond (native binary ZAP) ───────────────────────
@@ -699,11 +741,10 @@ func (d *dispatcher) PushQuery(ns, queue, workflowID, runID, queryType string, a
 	pq := &pendingQuery{token: token, resCh: make(chan queryResponse, 1), at: now}
 	d.queries[token] = pq
 	d.linkQueryLocked(pq)
-	send := d.send
 	peer := sub.peerID
 	d.mu.Unlock()
 
-	if send == nil {
+	if d.send == nil {
 		d.CancelQuery(token)
 		return "", nil, fmt.Errorf("dispatcher send not wired")
 	}
@@ -715,7 +756,7 @@ func (d *dispatcher) PushQuery(ns, queue, workflowID, runID, queryType string, a
 		QueryType:  queryType,
 		Args:       args,
 	})
-	if err := send(peer, OpcodeDeliverQuery, body); err != nil {
+	if err := d.push(peer, OpcodeDeliverQuery, body); err != nil {
 		d.CancelQuery(token)
 		return "", nil, err
 	}

@@ -208,7 +208,7 @@ func (e *engine) startActivityOnceOpts(ns string, opts StartActivityOptions) (*S
 
 	var runAtNs int64
 	var built StandaloneActivity
-	res, err := e.store.be.enqueueActivity(context.Background(), e.principal, ns, idemKey, func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error) {
+	res, err := e.store.enqueueActivity(ns, idemKey, func(now time.Time) (storepkg.ActivityQueueEntry, string, []byte, string, []byte, []byte, error) {
 		nowNs := now.UnixNano()
 		notBeforeStr := ""
 		runAtNs = nowNs
@@ -566,7 +566,9 @@ func (e *engine) ClaimNextActivity(ns, taskQueue, identity string, lease time.Du
 	if err != nil {
 		return nil, false, err
 	}
-	a, ok, _, err := e.claimNextActivityOnce(context.Background(), ns, taskQueue, identity, lease)
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	a, ok, _, err := e.claimNextActivityOnce(ctx, ns, taskQueue, identity, lease)
 	return a, ok, err
 }
 
@@ -854,8 +856,10 @@ func (e *engine) claimNextActivityFairOnce(ctx context.Context, ns, taskQueue, i
 // reapExpiredLeases reaps expired STARTED activity leases in ns using the
 // partial lease index (bounded batch, zero full table scans).
 func (e *engine) reapExpiredLeases(ns string) error {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
 	events, err := e.store.be.reapExpiredActivities(
-		context.Background(),
+		ctx,
 		e.principal,
 		ns,
 		"",
@@ -872,8 +876,10 @@ func (e *engine) reapExpiredLeases(ns string) error {
 // reapExpiredLeasesGlobal reaps expired STARTED activity leases across ALL
 // tenants and namespaces in a single indexed bounded query.
 func (e *engine) reapExpiredLeasesGlobal() error {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
 	events, err := e.store.be.reapExpiredActivitiesGlobal(
-		context.Background(),
+		ctx,
 		256,
 		reapActivityMutator,
 	)
@@ -1069,7 +1075,7 @@ func (e *engine) ReleaseActivity(ns, activityID, runID, reason, identity string,
 func (e *engine) ReleaseActivityFenced(ns, activityID, runID, reason, identity string, delay time.Duration, leaseEpoch int64, leaseToken string) error {
 	ns = normalizeNamespace(ns)
 	var out StandaloneActivity
-	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, wakeup, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1172,7 +1178,7 @@ func (e *engine) FailActivityFenced(ns, activityID, runID, cause, identity strin
 	ns = normalizeNamespace(ns)
 	var retrying bool
 	var out StandaloneActivity
-	_, wakeup, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, wakeup, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1350,7 +1356,7 @@ func (e *engine) HeartbeatActivity(ns, activityID, runID string, details any) er
 // HeartbeatActivityFenced is HeartbeatActivity with explicit lease epoch/token fencing.
 func (e *engine) HeartbeatActivityFenced(ns, activityID, runID string, details any, identity string, leaseEpoch int64, leaseToken string) error {
 	ns = normalizeNamespace(ns)
-	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, _, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
@@ -1473,7 +1479,7 @@ func actKey(ns, activityID, runID string) string {
 func (e *engine) activityTerminalFenced(ns, activityID, runID, status, eventType, evKind string, attrs any, result any, setResult bool, cause string, fence leaseFence) error {
 	ns = normalizeNamespace(ns)
 	var out StandaloneActivity
-	_, _, err := e.store.be.mutateActivity(context.Background(), e.principal, ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
+	_, _, err := e.store.mutateActivity(ns, activityID, runID, func(rawAct []byte, q *storepkg.ActivityQueueEntry, now time.Time) (storepkg.ActivityMutationPlan, error) {
 		var a StandaloneActivity
 		if err := json.Unmarshal(rawAct, &a); err != nil {
 			return storepkg.ActivityMutationPlan{}, err
