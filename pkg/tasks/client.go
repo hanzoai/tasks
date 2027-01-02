@@ -247,15 +247,14 @@ func (c *Client) connectZAP() error {
 }
 
 // callDurable is the one ZAP request path shared by submit and schedule.
-// It marshals body into the canonical envelope, stamps op, and reports a
-// non-2xx status as an error.
-func (c *Client) callDurable(op uint16, body any) error {
+// It sends req on op and reports a non-2xx status as an error.
+func (c *Client) callDurable(op uint16, req client.Message) error {
 	if err := c.connectZAP(); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(body)
+	raw, err := client.Encode(req)
 	if err != nil {
-		return fmt.Errorf("taskqueue: marshal: %w", err)
+		return fmt.Errorf("taskqueue: encode: %w", err)
 	}
 	msg, err := wireSend(op, raw)
 	if err != nil {
@@ -277,19 +276,19 @@ func (c *Client) callDurable(op uint16, body any) error {
 // submitZAP starts a one-shot workflow (opStartWorkflow). The task type is
 // the workflow type; the payload is the workflow input.
 func (c *Client) submitZAP(taskType string, payload map[string]any) error {
-	return c.callDurable(opStartWorkflow, map[string]any{
-		"namespace":     "default",
-		"workflow_type": taskType,
-		"task_queue":    "ats",
-		"input":         payload,
-	})
+	req := &client.StartWorkflowRequest{Namespace: "default", WorkflowType: taskType, TaskQueue: "ats"}
+	if payload != nil {
+		var err error
+		if req.Input, err = json.Marshal(payload); err != nil {
+			return fmt.Errorf("taskqueue: marshal: %w", err)
+		}
+	}
+	return c.callDurable(opStartWorkflow, req)
 }
 
 // scheduleIntervalZAP creates a recurring interval schedule (opCreateSchedule).
 func (c *Client) scheduleIntervalZAP(name string, interval time.Duration) error {
-	if err := c.callDurable(opCreateSchedule, scheduleEnvelope(name, map[string]any{
-		"interval": []map[string]any{{"interval": interval.String()}},
-	})); err != nil {
+	if err := c.createScheduleZAP(name, client.ScheduleSpec{Interval: interval}); err != nil {
 		return err
 	}
 	c.logger.Info("taskqueue: ZAP interval schedule created", "name", name, "interval", interval)
@@ -298,30 +297,24 @@ func (c *Client) scheduleIntervalZAP(name string, interval time.Duration) error 
 
 // scheduleCronZAP creates a recurring cron schedule (opCreateSchedule).
 func (c *Client) scheduleCronZAP(name, expr string) error {
-	if err := c.callDurable(opCreateSchedule, scheduleEnvelope(name, map[string]any{
-		"cron": []string{expr},
-	})); err != nil {
+	if err := c.createScheduleZAP(name, client.ScheduleSpec{Cron: []string{expr}}); err != nil {
 		return err
 	}
 	c.logger.Info("taskqueue: ZAP cron schedule created", "name", name, "expr", expr)
 	return nil
 }
 
-// scheduleEnvelope builds the create-schedule request body shared by the
-// interval and cron paths. spec carries either an "interval" or a "cron"
-// entry; the action starts a workflow named after the schedule.
-func scheduleEnvelope(name string, spec map[string]any) map[string]any {
-	return map[string]any{
-		"namespace":   "default",
-		"schedule_id": name,
-		"schedule": map[string]any{
-			"spec": spec,
-			"action": map[string]any{
-				"workflow_type": name,
-				"task_queue":    "ats",
-			},
+// createScheduleZAP creates a schedule that starts a workflow named after it.
+func (c *Client) createScheduleZAP(name string, spec client.ScheduleSpec) error {
+	return c.callDurable(opCreateSchedule, &client.ScheduleRequest{
+		Namespace:  "default",
+		ScheduleID: name,
+		Schedule: client.Schedule{
+			ID:     name,
+			Spec:   spec,
+			Action: client.ScheduleAction{WorkflowType: name, TaskQueue: "ats"},
 		},
-	}
+	})
 }
 
 // addLocalInterval runs fn on a ticker (dev fallback, no persistence).

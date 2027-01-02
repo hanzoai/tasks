@@ -18,9 +18,7 @@ import "context"
 //	Workers Subscribe once per (namespace, taskQueue, kind); the server
 //	pushes Deliver{Workflow,Activity}Task as work arrives, and pushes
 //	DeliverActivityResult to the workflow's worker when an activity
-//	completes. There is no polling. The authoritative wire shapes live
-//	in pkg/tasks/dispatch.go (workflowTaskDeliveryJSON,
-//	activityTaskDeliveryJSON, activityResultDeliveryJSON).
+//	completes. There is no polling. The wire shapes are in wire_binary.go.
 //
 // Append-only across releases; never reuse a value. 0x00A0 and 0x00A1
 // were repurposed from Poll{Workflow,Activity}Task to
@@ -49,7 +47,7 @@ const (
 
 	// Realtime event streaming over the shared ZAP connection.
 	// Client → server (Call): subscribe / unsubscribe.
-	// Server → client (Send): push decoded Event JSON envelope.
+	// Server → client (Send): push a binary event frame.
 	OpcodeSubscribeEvents   uint16 = 0x0091
 	OpcodeUnsubscribeEvents uint16 = 0x0092
 	OpcodeDeliverEvent      uint16 = 0x00B5

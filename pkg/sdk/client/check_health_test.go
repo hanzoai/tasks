@@ -13,11 +13,11 @@ import (
 func TestCheckHealthOpcode(t *testing.T) {
 	t.Parallel()
 	st := &stubTransport{
-		dynamicReply: func(op uint16, _ []byte) (map[string]any, uint32, string, error) {
+		dynamicReply: func(op uint16, _ []byte) (Message, uint32, string, error) {
 			if op != opHealth {
 				return nil, 0, "", errors.New("wrong opcode")
 			}
-			return map[string]any{"service": "hanzo-tasks", "status": "ok"}, 0, "", nil
+			return &CheckHealthResponse{Service: "hanzo-tasks", Status: "ok"}, 0, "", nil
 		},
 	}
 	c, _ := Dial(Options{Transport: st})
@@ -37,7 +37,7 @@ func TestCheckHealthOpcode(t *testing.T) {
 // TestCheckHealthNilRequestAccepted treats nil as empty.
 func TestCheckHealthNilRequestAccepted(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{"service": "hanzo-tasks", "status": "ok"}}
+	st := &stubTransport{resp: &CheckHealthResponse{Service: "hanzo-tasks", Status: "ok"}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	if _, err := c.CheckHealth(context.Background(), nil); err != nil {
@@ -49,7 +49,7 @@ func TestCheckHealthNilRequestAccepted(t *testing.T) {
 // CheckHealth (structured response) are shape-consistent.
 func TestCheckHealthMatchesHealth(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{"service": "hanzo-tasks", "status": "ok"}}
+	st := &stubTransport{resp: &CheckHealthResponse{Service: "hanzo-tasks", Status: "ok"}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	svc, status, err := c.Health(context.Background())

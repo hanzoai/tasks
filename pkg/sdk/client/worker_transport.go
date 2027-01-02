@@ -5,7 +5,6 @@ package client
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -18,10 +17,8 @@ import (
 //
 // The wire layout for Subscribe / Respond / Heartbeat / Schedule follows
 // the constants declared in transport.go. Server-push deliveries
-// (OpcodeDeliverWorkflowTask / ActivityTask / ActivityResult) carry
-// JSON bodies matching the workflowTaskDeliveryJSON /
-// activityTaskDeliveryJSON / activityResultDeliveryJSON shapes in
-// pkg/tasks/dispatch.go — those are authoritative.
+// (OpcodeDeliverWorkflowTask / ActivityTask) are the binary frames in
+// wire_binary.go.
 func NewWorkerTransport(t Transport) WorkerTransport {
 	return &workerTransport{t: t}
 }
@@ -114,8 +111,8 @@ func (w *workerTransport) OnWorkflowTask(fn func(*WorkflowTask)) {
 		return
 	}
 	w.t.Handle(OpcodeDeliverWorkflowTask, func(_ string, body []byte) {
-		task := decodeWorkflowDelivery(body)
-		if task == nil {
+		task, err := DecodeWorkflowTaskDelivery(body)
+		if err != nil {
 			return
 		}
 		w.mu.RLock()
@@ -141,8 +138,8 @@ func (w *workerTransport) OnActivityTask(fn func(*ActivityTask)) {
 		return
 	}
 	w.t.Handle(OpcodeDeliverActivityTask, func(_ string, body []byte) {
-		task := decodeActivityDelivery(body)
-		if task == nil {
+		task, err := DecodeActivityTaskDelivery(body)
+		if err != nil {
 			return
 		}
 		w.mu.RLock()
@@ -152,72 +149,6 @@ func (w *workerTransport) OnActivityTask(fn func(*ActivityTask)) {
 			cb(task)
 		}
 	})
-}
-
-// decodeWorkflowDelivery decodes a native binary ZAP WorkflowTask delivery
-// (preferred, zero JSON) or falls back to legacy v1 JSON delivery bytes.
-func decodeWorkflowDelivery(body []byte) *WorkflowTask {
-	if isFramedZAP(body) {
-		task, err := DecodeWorkflowTaskDelivery(body)
-		if err != nil {
-			return nil
-		}
-		return task
-	}
-	var msg struct {
-		TaskToken        string `json:"task_token"`
-		WorkflowID       string `json:"workflow_id"`
-		RunID            string `json:"run_id"`
-		WorkflowTypeName string `json:"workflow_type_name"`
-		History          string `json:"history,omitempty"`
-	}
-	if err := json.Unmarshal(body, &msg); err != nil || msg.TaskToken == "" {
-		return nil
-	}
-	return &WorkflowTask{
-		TaskToken:        []byte(msg.TaskToken),
-		WorkflowID:       msg.WorkflowID,
-		RunID:            msg.RunID,
-		WorkflowTypeName: msg.WorkflowTypeName,
-		History:          []byte(msg.History),
-	}
-}
-
-// decodeActivityDelivery decodes a native binary ZAP ActivityTask delivery
-// (preferred, zero JSON) or falls back to legacy v1 JSON delivery bytes.
-func decodeActivityDelivery(body []byte) *ActivityTask {
-	if isFramedZAP(body) {
-		task, err := DecodeActivityTaskDelivery(body)
-		if err != nil {
-			return nil
-		}
-		return task
-	}
-	var msg struct {
-		TaskToken             string `json:"task_token"`
-		WorkflowID            string `json:"workflow_id"`
-		RunID                 string `json:"run_id"`
-		ActivityID            string `json:"activity_id"`
-		ActivityTypeName      string `json:"activity_type_name"`
-		Input                 string `json:"input,omitempty"`
-		ScheduledTimeMs       int64  `json:"scheduled_time_ms"`
-		StartToCloseTimeoutMs int64  `json:"start_to_close_timeout_ms,omitempty"`
-		HeartbeatTimeoutMs    int64  `json:"heartbeat_timeout_ms,omitempty"`
-	}
-	if err := json.Unmarshal(body, &msg); err != nil || msg.TaskToken == "" {
-		return nil
-	}
-	return &ActivityTask{
-		TaskToken:             []byte(msg.TaskToken),
-		WorkflowID:            msg.WorkflowID,
-		RunID:                 msg.RunID,
-		ActivityID:            msg.ActivityID,
-		ActivityTypeName:      msg.ActivityTypeName,
-		Input:                 []byte(msg.Input),
-		ScheduledTimeMs:       msg.ScheduledTimeMs,
-		StartToCloseTimeoutMs: msg.StartToCloseTimeoutMs,
-		HeartbeatTimeoutMs:    msg.HeartbeatTimeoutMs,
-	}
 }
 
 // ── responses ──────────────────────────────────────────────────────────

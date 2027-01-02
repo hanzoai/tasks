@@ -17,11 +17,11 @@ func TestSignalWithStartWorkflowOpcode(t *testing.T) {
 	t.Parallel()
 	const wantRunID = "sws-run-1"
 	st := &stubTransport{
-		dynamicReply: func(op uint16, _ []byte) (map[string]any, uint32, string, error) {
+		dynamicReply: func(op uint16, _ []byte) (Message, uint32, string, error) {
 			if op != opSignalWithStartWorkflow {
 				return nil, 0, "", errors.New("wrong opcode")
 			}
-			return map[string]any{"run_id": wantRunID}, 0, "", nil
+			return &WorkflowResponse{RunID: wantRunID}, 0, "", nil
 		},
 	}
 	c, err := Dial(Options{Namespace: "billing", Transport: st})
@@ -58,11 +58,11 @@ func TestSignalWithStartWorkflowOpcode(t *testing.T) {
 	}
 }
 
-// TestSignalWithStartWorkflowEncodesFields verifies the JSON wire
+// TestSignalWithStartWorkflowEncodesFields verifies the wire
 // shape carries both Start + Signal fields per schema/tasks.zap.
 func TestSignalWithStartWorkflowEncodesFields(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{"run_id": "r"}}
+	st := &stubTransport{resp: &WorkflowResponse{RunID: "r"}}
 	c, _ := Dial(Options{Namespace: "billing", Transport: st})
 	defer c.Close()
 	_, err := c.SignalWithStartWorkflow(
@@ -76,35 +76,22 @@ func TestSignalWithStartWorkflowEncodesFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignalWithStartWorkflow: %v", err)
 	}
-	var req map[string]any
+	var req StartWorkflowRequest
 	if err := decodeStubRequestBody(st.gotBody, &req); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if req["workflow_id"] != "wf-1" {
-		t.Fatalf("workflow_id = %v", req["workflow_id"])
+	if req.WorkflowID != "wf-1" || req.SignalName != "Go" || req.TaskQueue != "q" || req.WorkflowType != "WF" {
+		t.Fatalf("request = %+v", req)
 	}
-	if req["signal_name"] != "Go" {
-		t.Fatalf("signal_name = %v", req["signal_name"])
-	}
-	if req["signal_input"] != "signal-arg" {
-		t.Fatalf("signal_input = %v", req["signal_input"])
-	}
-	if req["task_queue"] != "q" {
-		t.Fatalf("task_queue = %v", req["task_queue"])
-	}
-	if req["workflow_type"] != "WF" {
-		t.Fatalf("workflow_type = %v", req["workflow_type"])
-	}
-	input, _ := req["input"].([]any)
-	if len(input) != 1 || input[0] != "arg0" {
-		t.Fatalf("input = %v", input)
+	if string(req.SignalInput) != `"signal-arg"` || string(req.Input) != `["arg0"]` {
+		t.Fatalf("signal input = %s, input = %s", req.SignalInput, req.Input)
 	}
 }
 
 // TestSignalWithStartRequiresWorkflowID rejects empty workflowID.
 func TestSignalWithStartRequiresWorkflowID(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{"run_id": "r"}}
+	st := &stubTransport{}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	_, err := c.SignalWithStartWorkflow(context.Background(), "", "sig", nil,
@@ -117,7 +104,7 @@ func TestSignalWithStartRequiresWorkflowID(t *testing.T) {
 // TestSignalWithStartRequiresSignalName rejects empty signalName.
 func TestSignalWithStartRequiresSignalName(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{"run_id": "r"}}
+	st := &stubTransport{}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	_, err := c.SignalWithStartWorkflow(context.Background(), "wf", "", nil,

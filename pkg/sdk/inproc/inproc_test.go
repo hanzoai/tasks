@@ -4,7 +4,6 @@ package inproc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -43,9 +42,9 @@ func TestTransport_RoundTrip_EnvelopeBody(t *testing.T) {
 	d := &fakeDispatcher{}
 	tr := NewTransport(d)
 
-	body, err := json.Marshal(map[string]string{"namespace": "default", "workflow_id": "wf-1"})
+	body, err := client.Encode(&client.WorkflowRequest{Namespace: "default", WorkflowID: "wf-1"})
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("encode: %v", err)
 	}
 
 	resp, err := tr.Call(context.Background(), 0x0060, body)
@@ -145,8 +144,7 @@ func TestNewClient_DefaultsAddressSentinel(t *testing.T) {
 	defer c.Close()
 
 	// Health is the smallest round-trip; the fake dispatcher echoes
-	// the request body, so the response decode will fail JSON-shape
-	// for HealthResponse — but the transport plumbing succeeded if we
+	// the request body, so the response decode fails — but the transport plumbing succeeded if we
 	// got that far without a connect error.
 	_, _, err = c.Health(context.Background())
 	if err == nil {

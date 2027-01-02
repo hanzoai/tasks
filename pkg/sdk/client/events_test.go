@@ -4,7 +4,6 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,19 +42,18 @@ func (s *eventStubTransport) Call(ctx context.Context, op uint16, body []byte) (
 
 	switch op {
 	case OpcodeSubscribeEvents:
-		payload, _ := json.Marshal(map[string]string{"subscription_id": subID})
+		payload, _ := Encode(&Subscription{ID: subID})
 		return encodeTestResponseFrame(op, 200, "", payload), nil
 	case OpcodeUnsubscribeEvents:
-		var req map[string]string
-		_ = json.Unmarshal(body, &req)
+		var req Subscription
+		_ = Decode(body, &req)
 		select {
-		case s.unsubCh <- req["subscription_id"]:
+		case s.unsubCh <- req.ID:
 		default:
 		}
-		payload, _ := json.Marshal(map[string]bool{"ok": true})
-		return encodeTestResponseFrame(op, 200, "", payload), nil
+		return encodeTestResponseFrame(op, 200, "", nil), nil
 	default:
-		return encodeTestResponseFrame(op, 200, "", []byte(`{}`)), nil
+		return encodeTestResponseFrame(op, 200, "", nil), nil
 	}
 }
 
@@ -63,17 +61,6 @@ func (s *eventStubTransport) Handle(opcode uint16, fn func(from string, body []b
 	s.mu.Lock()
 	s.handlers[opcode] = fn
 	s.mu.Unlock()
-}
-
-func (s *eventStubTransport) pushEvent(ev Event) {
-	s.mu.Lock()
-	fn := s.handlers[OpcodeDeliverEvent]
-	s.mu.Unlock()
-	if fn == nil {
-		return
-	}
-	b, _ := json.Marshal(ev)
-	fn("tasks-server", b)
 }
 
 func (s *eventStubTransport) pushBinaryEvent(ev EventWire) {
@@ -119,7 +106,9 @@ func TestClientSubscribeEventsOverSharedZAP(t *testing.T) {
 		RunID:      "run-1",
 		At:         "2026-12-27T00:00:00Z",
 	}
-	tr.pushEvent(want)
+	tr.pushBinaryEvent(EventWire{
+		Kind: want.Kind, Namespace: want.Namespace, WorkflowID: want.WorkflowID, RunID: want.RunID, At: want.At,
+	})
 
 	for i, ch := range []<-chan Event{ch1, ch2} {
 		select {

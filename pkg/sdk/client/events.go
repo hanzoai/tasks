@@ -57,31 +57,25 @@ func decodeEventPayload(body []byte) (Event, error) {
 	if len(body) == 0 {
 		return Event{}, errors.New("hanzo/tasks/client: empty event payload")
 	}
-	if IsFramedZAP(body) {
-		ew, err := DecodeEventBinary(body)
-		if err != nil {
-			return Event{}, err
-		}
-		ev := Event{
-			Kind:       ew.Kind,
-			Namespace:  ew.Namespace,
-			WorkflowID: ew.WorkflowID,
-			RunID:      ew.RunID,
-			ScheduleID: ew.ScheduleID,
-			BatchID:    ew.BatchID,
-			At:         ew.At,
-		}
-		if len(ew.Data) > 0 {
-			var data any
-			if err := json.Unmarshal(ew.Data, &data); err == nil {
-				ev.Data = data
-			}
-		}
-		return ev, nil
-	}
-	var ev Event
-	if err := json.Unmarshal(body, &ev); err != nil {
+	ew, err := DecodeEventBinary(body)
+	if err != nil {
 		return Event{}, err
+	}
+	ev := Event{
+		Kind:       ew.Kind,
+		Namespace:  ew.Namespace,
+		WorkflowID: ew.WorkflowID,
+		RunID:      ew.RunID,
+		ScheduleID: ew.ScheduleID,
+		BatchID:    ew.BatchID,
+		At:         ew.At,
+	}
+	// Data is the engine's free-form detail, carried as JSON.
+	if len(ew.Data) > 0 {
+		var data any
+		if err := json.Unmarshal(ew.Data, &data); err == nil {
+			ev.Data = data
+		}
 	}
 	return ev, nil
 }
@@ -163,12 +157,8 @@ func (c *clientImpl) SubscribeEvents(ctx context.Context) (<-chan Event, error) 
 	closedCh := c.eventClosedCh
 	c.eventMu.Unlock()
 
-	var resp struct {
-		SubscriptionID string `json:"subscription_id"`
-	}
-	err := c.roundTrip(ctx, OpcodeSubscribeEvents, map[string]any{
-		"namespace": c.namespace,
-	}, &resp)
+	var resp Subscription
+	err := c.roundTrip(ctx, OpcodeSubscribeEvents, &NamespaceRequest{Namespace: c.namespace}, &resp)
 	if err != nil {
 		c.eventMu.Lock()
 		delete(c.eventSubs, localID)
@@ -184,11 +174,9 @@ func (c *clientImpl) SubscribeEvents(ctx context.Context) (<-chan Event, error) 
 			delete(c.eventSubs, localID)
 			c.eventMu.Unlock()
 			sub.close()
-			if resp.SubscriptionID != "" {
+			if resp.ID != "" {
 				unsubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = c.roundTrip(unsubCtx, OpcodeUnsubscribeEvents, map[string]any{
-					"subscription_id": resp.SubscriptionID,
-				}, nil)
+				_ = c.roundTrip(unsubCtx, OpcodeUnsubscribeEvents, &resp, nil)
 				cancel()
 			}
 		case <-closedCh:

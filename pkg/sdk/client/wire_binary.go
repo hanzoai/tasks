@@ -324,7 +324,7 @@ func EncodeSubscribeTasksResponse(subID string, status uint32, errMsg string) (*
 	return zap.Parse(b.FinishWithFlags(FlagNativeBinary))
 }
 
-// DecodeSubscribeTasksResponse decodes a binary or legacy JSON subscribe response.
+// DecodeSubscribeTasksResponse decodes a subscribe response.
 func DecodeSubscribeTasksResponse(frame []byte) (string, error) {
 	msg, err := zap.Parse(frame)
 	if err != nil {
@@ -336,20 +336,10 @@ func DecodeSubscribeTasksResponse(frame []byte) (string, error) {
 	if status != 0 && status != 200 {
 		return "", fmt.Errorf("subscribe: status %d: %s", status, detail)
 	}
-	if IsNativeBinary(msg) {
-		return string(root.Bytes(FieldRespSubID)), nil
+	if !IsNativeBinary(msg) {
+		return "", errors.New("subscribe: response is not a binary frame")
 	}
-	payload := root.Bytes(EnvelopeBody)
-	if len(payload) == 0 {
-		return "", nil
-	}
-	var resp struct {
-		SubID string `json:"subscription_id"`
-	}
-	if err := json.Unmarshal(payload, &resp); err != nil {
-		return "", fmt.Errorf("subscribe body: %w", err)
-	}
-	return resp.SubID, nil
+	return string(root.Bytes(FieldRespSubID)), nil
 }
 
 // EncodeUnsubscribeTasksRequest encodes a native binary ZAP unsubscribe frame.
@@ -624,7 +614,7 @@ func EncodeStartChildWorkflowRequest(req StartChildWorkflowRequest, authToken st
 	return b.FinishWithFlags((OpcodeStartChildWorkflow << 8) | FlagNativeBinary), nil
 }
 
-// DecodeStartChildWorkflowResponse decodes a binary or legacy JSON StartChildWorkflow response.
+// DecodeStartChildWorkflowResponse decodes a StartChildWorkflow response.
 func DecodeStartChildWorkflowResponse(frame []byte) (*StartChildWorkflowResponse, error) {
 	msg, err := zap.Parse(frame)
 	if err != nil {
@@ -636,19 +626,7 @@ func DecodeStartChildWorkflowResponse(frame []byte) (*StartChildWorkflowResponse
 	if status != 0 && status != 200 {
 		return nil, fmt.Errorf("start child: status %d: %s", status, detail)
 	}
-	if IsNativeBinary(msg) {
-		return &StartChildWorkflowResponse{RunID: string(root.Bytes(FieldRespChildRunID))}, nil
-	}
-	payload := root.Bytes(EnvelopeBody)
-	var resp struct {
-		RunID string `json:"run_id"`
-	}
-	if len(payload) > 0 {
-		if err := json.Unmarshal(payload, &resp); err != nil {
-			return nil, fmt.Errorf("start child body: %w", err)
-		}
-	}
-	return &StartChildWorkflowResponse{RunID: resp.RunID}, nil
+	return &StartChildWorkflowResponse{RunID: string(root.Bytes(FieldRespChildRunID))}, nil
 }
 
 // AttachBinaryAuthToken injects authToken into a pre-framed native binary ZAP
@@ -799,6 +777,10 @@ func DecodeCommandsBinary(data []byte) ([]WorkflowCommand, error) {
 	}
 	count := int(binary.LittleEndian.Uint32(buf[:4]))
 	buf = buf[4:]
+	// count comes from the sender; bound it by the bytes present.
+	if count < 0 || count > len(buf)/21 {
+		return nil, errors.New("commands binary: count exceeds payload")
+	}
 	cmds := make([]WorkflowCommand, count)
 	for i := 0; i < count; i++ {
 		if len(buf) < 1+4+8+8 {
@@ -922,6 +904,9 @@ func readRetryPolicyBinary(buf []byte) (*RetryPolicyJSON, []byte, error) {
 	}
 	n := int(binary.LittleEndian.Uint32(buf[28:32]))
 	buf = buf[32:]
+	if n < 0 || n > len(buf)/4 {
+		return nil, nil, errors.New("tasks binary: retry policy count exceeds payload")
+	}
 	if n > 0 {
 		rp.NonRetryableErrorTypes = make([]string, 0, n)
 		for i := 0; i < n; i++ {

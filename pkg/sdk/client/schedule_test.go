@@ -12,7 +12,7 @@ import (
 // hits opcode 0x0074 with the new schedule body.
 func TestUpdateScheduleEmitsCorrectOpcodeAndBody(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, err := Dial(Options{Namespace: "default", Transport: st})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
@@ -38,20 +38,20 @@ func TestUpdateScheduleEmitsCorrectOpcodeAndBody(t *testing.T) {
 	if st.gotOp != opUpdateSchedule {
 		t.Fatalf("opcode = 0x%04x, want 0x%04x", st.gotOp, opUpdateSchedule)
 	}
-	var req map[string]any
+	var req ScheduleRequest
 	if err := decodeStubRequestBody(st.gotBody, &req); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if req["schedule_id"] != "sched-1" {
-		t.Fatalf("schedule_id missing: %v", req["schedule_id"])
+	if req.ScheduleID != "sched-1" || req.Schedule.Spec.Interval != 30*time.Second || req.Schedule.Action.WorkflowType != "Tick" {
+		t.Fatalf("request = %+v", req)
 	}
 }
 
-// TestTriggerScheduleEmitsCorrectOpcodeAndPolicy asserts TriggerSchedule
-// hits opcode 0x0075 and propagates the overlap policy.
-func TestTriggerScheduleEmitsCorrectOpcodeAndPolicy(t *testing.T) {
+// TestTriggerScheduleEmitsCorrectOpcode asserts TriggerSchedule
+// hits opcode 0x0075 with the schedule id.
+func TestTriggerScheduleEmitsCorrectOpcode(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 
@@ -61,15 +61,12 @@ func TestTriggerScheduleEmitsCorrectOpcodeAndPolicy(t *testing.T) {
 	if st.gotOp != opTriggerSchedule {
 		t.Fatalf("opcode = 0x%04x, want 0x%04x", st.gotOp, opTriggerSchedule)
 	}
-	var req map[string]any
+	var req ScheduleRequest
 	if err := decodeStubRequestBody(st.gotBody, &req); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if req["schedule_id"] != "sched-2" {
-		t.Fatalf("schedule_id: %v", req["schedule_id"])
-	}
-	if req["overlap_policy"] != "skip" {
-		t.Fatalf("overlap_policy: %v", req["overlap_policy"])
+	if req.ScheduleID != "sched-2" {
+		t.Fatalf("schedule_id: %v", req.ScheduleID)
 	}
 }
 
@@ -77,19 +74,10 @@ func TestTriggerScheduleEmitsCorrectOpcodeAndPolicy(t *testing.T) {
 // round trip on opcode 0x0076 and the response wire shape.
 func TestDescribeScheduleEmitsCorrectOpcodeAndDecodesResponse(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{
-		"schedule": map[string]any{
-			"id":     "sched-3",
-			"paused": true,
-			"action": map[string]any{
-				"workflow_type": "Tick",
-				"task_queue":    "ticks",
-			},
-		},
-		"info": map[string]any{
-			"action_count":    int64(7),
-			"overlap_skipped": int64(2),
-		},
+	st := &stubTransport{resp: &Schedule{
+		ID:     "sched-3",
+		Paused: true,
+		Action: ScheduleAction{WorkflowType: "Tick", TaskQueue: "ticks"},
 	}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
@@ -107,11 +95,8 @@ func TestDescribeScheduleEmitsCorrectOpcodeAndDecodesResponse(t *testing.T) {
 	if !resp.Schedule.Paused {
 		t.Fatalf("schedule.paused must be true")
 	}
-	if resp.Info.ActionCount != 7 {
-		t.Fatalf("info.action_count = %d, want 7", resp.Info.ActionCount)
-	}
-	if resp.Info.OverlapSkipped != 2 {
-		t.Fatalf("info.overlap_skipped = %d, want 2", resp.Info.OverlapSkipped)
+	if resp.Schedule.Action.WorkflowType != "Tick" {
+		t.Fatalf("action = %+v", resp.Schedule.Action)
 	}
 }
 
@@ -119,7 +104,7 @@ func TestDescribeScheduleEmitsCorrectOpcodeAndDecodesResponse(t *testing.T) {
 // with paused=false.
 func TestUnpauseScheduleAlias(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 
@@ -129,19 +114,19 @@ func TestUnpauseScheduleAlias(t *testing.T) {
 	if st.gotOp != opPauseSchedule {
 		t.Fatalf("opcode = 0x%04x, want 0x%04x", st.gotOp, opPauseSchedule)
 	}
-	var req map[string]any
+	var req ScheduleRequest
 	if err := decodeStubRequestBody(st.gotBody, &req); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if req["paused"] != false {
-		t.Fatalf("paused must be false: %v", req["paused"])
+	if req.Paused {
+		t.Fatal("paused must be false")
 	}
 }
 
 // TestUpdateScheduleRequiresID rejects empty IDs.
 func TestUpdateScheduleRequiresID(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 
@@ -156,7 +141,7 @@ func TestUpdateScheduleRequiresID(t *testing.T) {
 // TestTriggerScheduleRequiresID rejects empty IDs.
 func TestTriggerScheduleRequiresID(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 
@@ -171,7 +156,7 @@ func TestTriggerScheduleRequiresID(t *testing.T) {
 // TestDescribeScheduleRequiresID rejects empty IDs.
 func TestDescribeScheduleRequiresID(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &NamespaceRequest{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 

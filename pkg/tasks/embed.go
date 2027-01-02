@@ -8,10 +8,10 @@
 package tasks
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,8 +34,6 @@ import (
 	storepkg "hanzo.ai/tasks/pkg/tasks/store"
 	"lux.network/zap"
 )
-
-var base64Std = base64.StdEncoding
 
 // EmbedConfig configures the in-process Tasks server.
 type EmbedConfig struct {
@@ -436,27 +434,12 @@ type walked struct {
 	walked map[string]bool
 }
 
-// wireSend builds a ZAP message for server-initiated push. If body is already
-// a native binary ZAP frame (e.g. from EncodeWorkflowTaskDelivery /
-// EncodeActivityTaskDelivery / EncodeCancelRequestDelivery / EncodeQueryDelivery),
-// it stamps opcode in the high byte while preserving FlagNativeBinary and parses
-// directly (zero envelope wrapping, zero JSON). Otherwise it wraps body in the
-// legacy single-field envelope.
+// wireSend stamps opcode on a binary frame for server push.
 func wireSend(opcode uint16, body []byte) (*zap.Message, error) {
-	if client.IsFramedZAP(body) {
-		frame, err := client.FrameBody(opcode, body)
-		if err != nil {
-			return nil, err
-		}
-		return zap.Parse(frame)
+	frame, err := client.FrameBody(opcode, body)
+	if err != nil {
+		return nil, err
 	}
-	b := zap.NewBuilder(envelopeObjectSize + len(body) + 32)
-	obj := b.StartObject(envelopeObjectSize)
-	obj.SetBytes(envelopeBody, body)
-	obj.SetUint32(envelopeStatus, 200)
-	obj.FinishAsRoot()
-	flags := uint16(opcode) << 8
-	frame := b.FinishWithFlags(flags)
 	return zap.Parse(frame)
 }
 
@@ -2175,27 +2158,20 @@ func handleIdentities(rq call, en *engine, ns string, sub []string) answer {
 // ── ZAP handler dispatch ────────────────────────────────────────────
 
 const (
-	opStartWorkflow     uint16 = 0x0060
-	opSignalWorkflow    uint16 = 0x0061
-	opCancelWorkflow    uint16 = 0x0062
-	opTerminateWorkflow uint16 = 0x0063
-	opDescribeWorkflow  uint16 = 0x0064
-	opListWorkflows     uint16 = 0x0065
-	// SignalWithStart is 0x0066 on the canonical wire (pkg/sdk/client +
-	// TS opcodes + schema/tasks.zap). The server previously registered it
-	// at 0x0069 and squatted 0x0066 with GetWorkflowHistory, so every
-	// client's signalWithStart 404'd — social's digest/sendEmail/poke all
-	// depend on it. GetWorkflowHistory has no ZAP client (HTTP-served), so
-	// it takes the now-free 0x0069.
+	opStartWorkflow           uint16 = 0x0060
+	opSignalWorkflow          uint16 = 0x0061
+	opCancelWorkflow          uint16 = 0x0062
+	opTerminateWorkflow       uint16 = 0x0063
+	opDescribeWorkflow        uint16 = 0x0064
+	opListWorkflows           uint16 = 0x0065
 	opSignalWithStartWorkflow uint16 = 0x0066
 	opQueryWorkflow           uint16 = 0x0067
-	opResetWorkflow           uint16 = 0x0068
-	opGetWorkflowHistory      uint16 = 0x0069
 	opCreateSchedule          uint16 = 0x0070
 	opListSchedules           uint16 = 0x0071
 	opDeleteSchedule          uint16 = 0x0072
 	opPauseSchedule           uint16 = 0x0073
-	opUnpauseSchedule         uint16 = 0x0074
+	opUpdateSchedule          uint16 = 0x0074
+	opTriggerSchedule         uint16 = 0x0075
 	opDescribeSchedule        uint16 = 0x0076
 	opRegisterNamespace       uint16 = 0x0080
 	opDescribeNamespace       uint16 = 0x0081
@@ -2204,10 +2180,8 @@ const (
 )
 
 func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, requireID bool) map[uint16]zap.Handler {
-	envBody := func(v any) ([]byte, error) { return json.Marshal(v) }
 	// scopeToken validates an IAM bearer token and returns the org-scoped
-	// engine view. Shared by both native binary ZAP handlers and legacy JSON
-	// envelope handlers.
+	// engine view. Shared by the typed and worker handlers.
 	scopeToken := func(tok string) (en *engine, status uint32, errMsg string) {
 		if validator == nil {
 			// Dev / embedded path. No ZAP-side validation.
@@ -2236,127 +2210,61 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		}
 		return rootEn.As(Org(org)), 0, ""
 	}
-	scope := func(msg *zap.Message, req map[string]any) (en *engine, status uint32, errMsg string) {
-		tok := client.DecodeEnvelopeAuthToken(msg)
-		if tok == "" {
-			tok, _ = req["auth_token"].(string)
+	// or is ns, or the default namespace when unnamed.
+	or := func(ns string) string { return cmp.Or(ns, defaultNS) }
+	done := func(err error) (client.Message, uint32, string) {
+		if err != nil {
+			return nil, 400, err.Error()
 		}
-		return scopeToken(tok)
+		return nil, 200, ""
 	}
-	wrap := func(fn func(en *engine, req map[string]any) (any, uint32, string)) zap.Handler {
-		return func(ctx context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
-			req := map[string]any{}
-			if msg != nil {
-				root := msg.Root()
-				if !root.IsNull() {
-					if rb := root.Bytes(envelopeBody); len(rb) > 0 {
-						_ = json.Unmarshal(rb, &req)
-					}
-				}
+	// run answers with the run an operation left behind.
+	run := func(wf *WorkflowExecution, err error) (client.Message, uint32, string) {
+		if err != nil {
+			return nil, 400, err.Error()
+		}
+		return &client.WorkflowResponse{WorkflowID: wf.Execution.WorkflowId, RunID: wf.Execution.RunId}, 200, ""
+	}
+	start := func(en *engine, r *client.StartWorkflowRequest, signal bool) (client.Message, uint32, string) {
+		input, err1 := userData(r.Input)
+		memo, err2 := userData(r.Memo)
+		payload, err3 := userData(r.SignalInput)
+		if err := errors.Join(err1, err2, err3); err != nil {
+			return done(err)
+		}
+		typ := TypeRef{Name: r.WorkflowType}
+		if !signal {
+			return run(en.startWorkflowFull(or(r.Namespace), r.WorkflowID, "", typ, r.TaskQueue, input, "", nil, memo, ""))
+		}
+		if r.SignalName == "" {
+			return nil, 400, "signal_name required"
+		}
+		return run(en.signalWithStartFull(or(r.Namespace), r.WorkflowID, "", typ, r.TaskQueue, input, r.SignalName, payload, "", nil, memo))
+	}
+	subscribe := func(kind taskKind) zap.Handler {
+		return func(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+			if !client.IsNativeBinary(msg) {
+				return client.EncodeSubscribeTasksResponse("", 400, errNotBinary)
 			}
-			en, st, em := scope(msg, req)
+			req, err := client.DecodeSubscribeTasksRequest(msg)
+			if err != nil {
+				return client.EncodeSubscribeTasksResponse("", 400, err.Error())
+			}
+			en, st, em := scopeToken(req.AuthToken)
 			if em != "" {
-				return envelope(nil, st, em)
+				return client.EncodeSubscribeTasksResponse("", st, em)
 			}
-			out, status, errMsg := fn(en, req)
-			body, _ := envBody(out)
-			return envelope(body, status, errMsg)
-		}
-	}
-	// wrapPeer exposes the caller's peerID to the handler so subscription
-	// state can be keyed off it. Used by legacy JSON Subscribe callers.
-	wrapPeer := func(fn func(en *engine, from string, req map[string]any) (any, uint32, string)) zap.Handler {
-		return func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			req := map[string]any{}
-			if msg != nil {
-				root := msg.Root()
-				if !root.IsNull() {
-					if rb := root.Bytes(envelopeBody); len(rb) > 0 {
-						_ = json.Unmarshal(rb, &req)
-					}
-				}
+			ns := or(req.Namespace)
+			id, err := en.disp.Subscribe(from, ns, req.TaskQueue, kind)
+			if err != nil {
+				return client.EncodeSubscribeTasksResponse("", 400, err.Error())
 			}
-			en, st, em := scope(msg, req)
-			if em != "" {
-				return envelope(nil, st, em)
-			}
-			out, status, errMsg := fn(en, from, req)
-			body, _ := envBody(out)
-			return envelope(body, status, errMsg)
+			en.workers.Register(Worker{
+				Identity: cmp.Or(req.Identity, from), Org: en.principal.Org, Namespace: ns, TaskQueue: req.TaskQueue,
+				SDKName: req.SDKName, SDKVersion: req.SDKVersion,
+			})
+			return client.EncodeSubscribeTasksResponse(id, 200, "")
 		}
-	}
-	str := func(req map[string]any, k string) string {
-		if v, ok := req[k].(string); ok {
-			return v
-		}
-		return ""
-	}
-	strOr := func(req map[string]any, k, def string) string {
-		if v, ok := req[k].(string); ok && v != "" {
-			return v
-		}
-		return def
-	}
-	// scheduleSDK marshals an engine Schedule into the SDK shape.
-	scheduleSDK := func(s *Schedule) map[string]any {
-		act := map[string]any{
-			"workflow_type": s.Action.WorkflowType.Name,
-			"task_queue":    s.Action.TaskQueue,
-		}
-		if s.Action.ActivityType.Name != "" {
-			act["activity_type"] = s.Action.ActivityType.Name
-		}
-		spec := map[string]any{
-			"cron": s.Spec.CronString,
-		}
-		if len(s.Spec.Interval) > 0 {
-			if d, err := time.ParseDuration(s.Spec.Interval[0].Interval); err == nil && d > 0 {
-				spec["interval_ms"] = d.Milliseconds()
-			}
-		}
-		return map[string]any{
-			"id":     s.ScheduleId,
-			"spec":   spec,
-			"action": act,
-			"paused": s.State.Paused,
-		}
-	}
-	_ = scheduleSDK
-	// wfInfoSDK marshals an engine WorkflowExecution into the
-	// snake_case SDK shape (WorkflowExecutionInfo) expected over ZAP.
-	wfInfoSDK := func(wf *WorkflowExecution) map[string]any {
-		statusInt := 0
-		switch wf.Status {
-		case "WORKFLOW_EXECUTION_STATUS_RUNNING":
-			statusInt = 1
-		case "WORKFLOW_EXECUTION_STATUS_COMPLETED":
-			statusInt = 2
-		case "WORKFLOW_EXECUTION_STATUS_FAILED":
-			statusInt = 3
-		case "WORKFLOW_EXECUTION_STATUS_CANCELED":
-			statusInt = 4
-		case "WORKFLOW_EXECUTION_STATUS_TERMINATED":
-			statusInt = 5
-		case "WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW":
-			statusInt = 6
-		}
-		out := map[string]any{
-			"workflow_id":    wf.Execution.WorkflowId,
-			"run_id":         wf.Execution.RunId,
-			"workflow_type":  wf.Type.Name,
-			"status":         statusInt,
-			"history_length": wf.HistoryLen,
-			"task_queue":     wf.TaskQueue,
-		}
-		// Empty time strings won't parse with omitempty time.Time on the
-		// SDK side; only include when present.
-		if wf.StartTime != "" {
-			out["start_time"] = wf.StartTime
-		}
-		if wf.CloseTime != "" {
-			out["close_time"] = wf.CloseTime
-		}
-		return out
 	}
 	// Event subscriptions pushed over ZAP (OpcodeSubscribeEvents / OpcodeUnsubscribeEvents).
 	var eventSubsMu sync.Mutex
@@ -2364,12 +2272,12 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 	var eventSubSeq atomic.Uint64
 
 	return map[uint16]zap.Handler{
-		client.OpcodeSubscribeEvents: wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
+		client.OpcodeSubscribeEvents: typed(scopeToken, func(en *engine, from string, req *client.NamespaceRequest) (client.Message, uint32, string) {
 			if en.disp == nil || en.disp.send == nil {
 				return nil, 503, "event push transport unavailable"
 			}
 			org := en.principal.Org
-			nsFilter := str(req, "namespace")
+			nsFilter := req.Namespace
 			subCtx, cancel := context.WithCancel(context.Background())
 			subID := fmt.Sprintf("ev-%d", eventSubSeq.Add(1))
 
@@ -2406,372 +2314,178 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 					}
 				}
 			}()
-			return map[string]string{"subscription_id": subID}, 200, ""
+			return &client.Subscription{ID: subID}, 200, ""
 		}),
-		client.OpcodeUnsubscribeEvents: wrap(func(_ *engine, req map[string]any) (any, uint32, string) {
-			id := strOr(req, "subscription_id", str(req, "subscriptionId"))
+		client.OpcodeUnsubscribeEvents: typed(scopeToken, func(_ *engine, _ string, req *client.Subscription) (client.Message, uint32, string) {
 			eventSubsMu.Lock()
-			cancel, ok := eventSubs[id]
+			cancel, ok := eventSubs[req.ID]
 			if ok {
-				delete(eventSubs, id)
+				delete(eventSubs, req.ID)
 			}
 			eventSubsMu.Unlock()
 			if ok {
 				cancel()
 			}
-			return map[string]bool{"ok": true}, 200, ""
+			return nil, 200, ""
 		}),
-		opHealth: wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
-			return map[string]any{"service": "tasks", "status": "ok", "namespace": defaultNS}, 200, ""
+		opHealth: typed(scopeToken, func(*engine, string, *client.NamespaceRequest) (client.Message, uint32, string) {
+			return &client.CheckHealthResponse{Service: "tasks", Status: "ok"}, 200, ""
 		}),
-		opListNamespaces: wrap(func(en *engine, _ map[string]any) (any, uint32, string) {
+		opListNamespaces: typed(scopeToken, func(en *engine, _ string, _ *client.NamespaceRequest) (client.Message, uint32, string) {
 			rows, err := en.ListNamespaces()
 			if err != nil {
 				return nil, 500, err.Error()
 			}
-			return map[string]any{"namespaces": rows}, 200, ""
+			out := &client.ListNamespacesResponse{}
+			for i := range rows {
+				out.Namespaces = append(out.Namespaces, namespaceMessage(&rows[i]))
+			}
+			return out, 200, ""
 		}),
-		opDescribeNamespace: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			n, ok, err := en.DescribeNamespace(str(req, "namespace"))
+		opDescribeNamespace: typed(scopeToken, func(en *engine, _ string, req *client.NamespaceRequest) (client.Message, uint32, string) {
+			n, ok, err := en.DescribeNamespace(req.Namespace)
 			if err != nil {
 				return nil, 500, err.Error()
 			}
 			if !ok {
 				return nil, 404, "namespace not found"
 			}
-			return n, 200, ""
+			out := namespaceMessage(n)
+			return &out, 200, ""
 		}),
-		opRegisterNamespace: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			var ns Namespace
-			if b, _ := json.Marshal(req); b != nil {
-				_ = json.Unmarshal(b, &ns)
-			}
-			// The SDK client sends the flat registerNamespaceWire shape
-			// ({"name","description","owner_email"}); map it onto NamespaceInfo
-			// when the nested {"namespaceInfo":{...}} form is absent so an
-			// org-scoped caller can register the namespace ExecuteWorkflow requires.
-			if ns.NamespaceInfo.Name == "" {
-				ns.NamespaceInfo.Name = strOr(req, "name", "")
-				ns.NamespaceInfo.Description = strOr(req, "description", "")
-				ns.NamespaceInfo.OwnerEmail = strOr(req, "owner_email", "")
-			}
-			if err := en.RegisterNamespace(ns); err != nil {
-				return nil, 400, err.Error()
-			}
-			return ns, 200, ""
+		opRegisterNamespace: typed(scopeToken, func(en *engine, _ string, req *client.RegisterNamespaceRequest) (client.Message, uint32, string) {
+			return done(en.RegisterNamespace(Namespace{NamespaceInfo: NamespaceInfo{
+				Name: req.Name, Description: req.Description, OwnerEmail: req.OwnerEmail,
+			}}))
 		}),
-		opStartWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			typeName := strOr(req, "workflow_type", "")
-			if typeName == "" {
-				if t, ok := req["workflowType"].(map[string]any); ok {
-					typeName, _ = t["name"].(string)
-				}
-			}
-			tq := strOr(req, "task_queue", "")
-			if tq == "" {
-				if q, ok := req["taskQueue"].(map[string]any); ok {
-					tq, _ = q["name"].(string)
-				}
-			}
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			reqID := strOr(req, "request_id", "")
-			sa, _ := req["search_attributes"].(map[string]any)
-			policy := strOr(req, "workflow_id_conflict_policy", str(req, "workflowIdConflictPolicy"))
-			wf, err := en.startWorkflowFull(ns, wfID, runID, TypeRef{Name: typeName}, tq, req["input"], reqID, sa, req["memo"], policy)
-			if err != nil {
-				return nil, 400, err.Error()
-			}
-			// SDK expects {run_id} response shape.
-			return map[string]any{"run_id": wf.Execution.RunId, "workflow_id": wf.Execution.WorkflowId}, 200, ""
+		opStartWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.StartWorkflowRequest) (client.Message, uint32, string) {
+			return start(en, req, false)
 		}),
-		opListWorkflows: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			rows, err := en.ListWorkflows(ns)
+		opSignalWithStartWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.StartWorkflowRequest) (client.Message, uint32, string) {
+			return start(en, req, true)
+		}),
+		opListWorkflows: typed(scopeToken, func(en *engine, _ string, req *client.NamespaceRequest) (client.Message, uint32, string) {
+			rows, err := en.ListWorkflows(or(req.Namespace))
 			if err != nil {
 				return nil, 500, err.Error()
 			}
-			out := make([]map[string]any, 0, len(rows))
+			out := &client.ListWorkflowsResponse{}
 			for i := range rows {
-				out = append(out, wfInfoSDK(&rows[i]))
+				out.Executions = append(out.Executions, workflowMessage(&rows[i]))
 			}
-			return map[string]any{"executions": out}, 200, ""
+			return out, 200, ""
 		}),
-		opDescribeWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			wf, ok, err := en.DescribeWorkflow(ns, wfID, runID)
+		opDescribeWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.WorkflowRequest) (client.Message, uint32, string) {
+			wf, ok, err := en.DescribeWorkflow(or(req.Namespace), req.WorkflowID, req.RunID)
 			if err != nil {
 				return nil, 500, err.Error()
 			}
 			if !ok {
 				return nil, 404, "workflow not found"
 			}
-			return map[string]any{"info": wfInfoSDK(wf)}, 200, ""
+			out := workflowMessage(wf)
+			return &out, 200, ""
 		}),
-		opSignalWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			sigName := strOr(req, "signal_name", str(req, "signalName"))
-			err := en.SignalWorkflow(ns, wfID, runID, sigName, req["input"])
+		opSignalWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.WorkflowRequest) (client.Message, uint32, string) {
+			payload, err := userData(req.Input)
 			if err != nil {
-				return nil, 400, err.Error()
+				return done(err)
 			}
-			return map[string]string{"status": "signaled"}, 200, ""
+			return done(en.SignalWorkflow(or(req.Namespace), req.WorkflowID, req.RunID, req.Name, payload))
 		}),
-		opCancelWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			wf, err := en.CancelWorkflow(ns, wfID, runID)
+		opCancelWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.WorkflowRequest) (client.Message, uint32, string) {
+			return run(en.CancelWorkflow(or(req.Namespace), req.WorkflowID, req.RunID))
+		}),
+		opTerminateWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.WorkflowRequest) (client.Message, uint32, string) {
+			return run(en.TerminateWorkflowWithReason(or(req.Namespace), req.WorkflowID, req.RunID, req.Reason, req.Identity))
+		}),
+		opQueryWorkflow: typed(scopeToken, func(en *engine, _ string, req *client.WorkflowRequest) (client.Message, uint32, string) {
+			args, err := userData(req.Input)
 			if err != nil {
-				return nil, 400, err.Error()
+				return done(err)
 			}
-			return wfInfoSDK(wf), 200, ""
-		}),
-		opTerminateWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			reason := strOr(req, "reason", "")
-			identity := strOr(req, "identity", "")
-			wf, err := en.TerminateWorkflowWithReason(ns, wfID, runID, reason, identity)
-			if err != nil {
-				return nil, 400, err.Error()
-			}
-			return wfInfoSDK(wf), 200, ""
-		}),
-		opGetWorkflowHistory: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			after := int64Field(req, "after_event_id")
-			page := int(int64Field(req, "page_size"))
-			reverse := false
-			if v, ok := req["reverse"].(bool); ok {
-				reverse = v
-			}
-			events, next, err := en.GetWorkflowHistory(ns, wfID, runID, after, page, reverse)
+			out, err := en.QueryWorkflow(or(req.Namespace), req.WorkflowID, req.RunID, req.Name, args)
 			if err != nil {
 				return nil, 404, err.Error()
 			}
-			return map[string]any{"events": events, "next_cursor": next}, 200, ""
-		}),
-		opQueryWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			qType := strOr(req, "query_type", str(req, "queryType"))
-			out, err := en.QueryWorkflow(ns, wfID, runID, qType, req["args"])
-			if err != nil {
-				return nil, 404, err.Error()
+			res := &client.QueryResponse{}
+			if out != nil {
+				if res.Result, err = json.Marshal(out); err != nil {
+					return nil, 500, err.Error()
+				}
 			}
-			return map[string]any{"query_result": out}, 200, ""
+			return res, 200, ""
 		}),
-		opResetWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			eventID := int64Field(req, "event_id")
-			reason := strOr(req, "reason", "")
-			identity := strOr(req, "identity", "")
-			wf, err := en.ResetWorkflow(ns, wfID, runID, eventID, reason, identity)
-			if err != nil {
-				return nil, 400, err.Error()
-			}
-			return wfInfoSDK(wf), 200, ""
-		}),
-		opSignalWithStartWorkflow: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			typeName := strOr(req, "workflow_type", "")
-			tq := strOr(req, "task_queue", "")
-			wfID := strOr(req, "workflow_id", str(req, "workflowId"))
-			runID := strOr(req, "run_id", str(req, "runId"))
-			sigName := strOr(req, "signal_name", str(req, "signalName"))
-			reqID := strOr(req, "request_id", "")
-			if sigName == "" {
-				return nil, 400, "signal_name required"
-			}
-			sa, _ := req["search_attributes"].(map[string]any)
-			wf, err := en.signalWithStartFull(ns, wfID, runID, TypeRef{Name: typeName}, tq, req["input"], sigName, req["signal_input"], reqID, sa, req["memo"])
-			if err != nil {
-				return nil, 400, err.Error()
-			}
-			return map[string]any{"workflow_id": wf.Execution.WorkflowId, "run_id": wf.Execution.RunId}, 200, ""
-		}),
-		opListSchedules: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			rows, err := en.ListSchedules(ns)
+		opListSchedules: typed(scopeToken, func(en *engine, _ string, req *client.NamespaceRequest) (client.Message, uint32, string) {
+			rows, err := en.ListSchedules(or(req.Namespace))
 			if err != nil {
 				return nil, 500, err.Error()
 			}
-			out := make([]map[string]any, 0, len(rows))
+			out := &client.ListSchedulesResponse{}
 			for i := range rows {
-				out = append(out, scheduleSDK(&rows[i]))
+				out.Schedules = append(out.Schedules, scheduleMessage(&rows[i]))
 			}
-			return map[string]any{"schedules": out}, 200, ""
+			return out, 200, ""
 		}),
-		opCreateSchedule: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			s := scheduleFromSDK(req, defaultNS)
-			if s.ScheduleId == "" {
+		opCreateSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			if req.ScheduleID == "" {
 				return nil, 400, "schedule_id required"
 			}
-			if err := en.CreateSchedule(s); err != nil {
-				return nil, 400, err.Error()
-			}
-			return scheduleSDK(&s), 200, ""
+			s := Schedule{ScheduleId: req.ScheduleID, Namespace: or(req.Namespace)}
+			applySchedule(&s, &req.Schedule)
+			return done(en.CreateSchedule(s))
 		}),
-		opDescribeSchedule: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			id := strOr(req, "schedule_id", str(req, "scheduleId"))
-			s, ok, err := en.DescribeSchedule(ns, id)
+		opUpdateSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			ns := or(req.Namespace)
+			cur, ok, err := en.DescribeSchedule(ns, req.ScheduleID)
 			if err != nil {
 				return nil, 500, err.Error()
 			}
 			if !ok {
 				return nil, 404, "schedule not found"
 			}
-			return scheduleSDK(s), 200, ""
+			applySchedule(cur, &req.Schedule)
+			_, err = en.UpdateSchedule(ns, req.ScheduleID, *cur)
+			return done(err)
 		}),
-		opDeleteSchedule: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			id := strOr(req, "schedule_id", str(req, "scheduleId"))
-			if err := en.DeleteSchedule(ns, id); err != nil {
-				return nil, 400, err.Error()
-			}
-			return map[string]string{"status": "deleted"}, 200, ""
+		opTriggerSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			return run(en.TriggerSchedule(or(req.Namespace), req.ScheduleID, ""))
 		}),
-		opPauseSchedule: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			id := strOr(req, "schedule_id", str(req, "scheduleId"))
-			paused := true
-			if p, ok := req["paused"].(bool); ok {
-				paused = p
+		opDescribeSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			s, ok, err := en.DescribeSchedule(or(req.Namespace), req.ScheduleID)
+			if err != nil {
+				return nil, 500, err.Error()
 			}
-			if err := en.PauseSchedule(ns, id, paused, str(req, "note")); err != nil {
-				return nil, 400, err.Error()
+			if !ok {
+				return nil, 404, "schedule not found"
 			}
-			out := "paused"
-			if !paused {
-				out = "running"
-			}
-			return map[string]string{"status": out}, 200, ""
+			out := scheduleMessage(s)
+			return &out, 200, ""
 		}),
-		opUnpauseSchedule: wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-			ns := strOr(req, "namespace", defaultNS)
-			id := strOr(req, "schedule_id", str(req, "scheduleId"))
-			if err := en.PauseSchedule(ns, id, false, ""); err != nil {
-				return nil, 400, err.Error()
-			}
-			return map[string]string{"status": "running"}, 200, ""
+		opDeleteSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			return done(en.DeleteSchedule(or(req.Namespace), req.ScheduleID))
+		}),
+		opPauseSchedule: typed(scopeToken, func(en *engine, _ string, req *client.ScheduleRequest) (client.Message, uint32, string) {
+			return done(en.PauseSchedule(or(req.Namespace), req.ScheduleID, req.Paused, ""))
 		}),
 
-		// ── subscribe / deliver task plumbing (native binary ZAP + v1 JSON fallback) ──
-		OpcodeSubscribeWorkflowTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			if client.IsNativeBinary(msg) {
-				req, err := client.DecodeSubscribeTasksRequest(msg)
-				if err != nil {
-					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
-				}
-				en, st, em := scopeToken(req.AuthToken)
-				if em != "" {
-					return client.EncodeSubscribeTasksResponse("", st, em)
-				}
-				ns := req.Namespace
-				if ns == "" {
-					ns = defaultNS
-				}
-				id, err := en.disp.Subscribe(from, ns, req.TaskQueue, kindWorkflow)
-				if err != nil {
-					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
-				}
-				ident := req.Identity
-				if ident == "" {
-					ident = from
-				}
-				en.workers.Register(Worker{
-					Identity: ident, Org: en.principal.Org, Namespace: ns, TaskQueue: req.TaskQueue,
-					SDKName: req.SDKName, SDKVersion: req.SDKVersion,
-				})
-				return client.EncodeSubscribeTasksResponse(id, 200, "")
+		// ── worker subscribe / respond (binary frames) ──
+		OpcodeSubscribeWorkflowTasks: subscribe(kindWorkflow),
+		OpcodeSubscribeActivityTasks: subscribe(kindActivity),
+		OpcodeUnsubscribeTasks: func(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+			if !client.IsNativeBinary(msg) {
+				return objectAck(0, errNotBinary, 400)
 			}
-			return wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
-				ns := strOr(req, "namespace", defaultNS)
-				q := strOr(req, "task_queue", str(req, "taskQueue"))
-				id, err := en.disp.Subscribe(from, ns, q, kindWorkflow)
-				if err != nil {
-					return nil, 400, err.Error()
-				}
-				en.workers.Register(Worker{
-					Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
-					SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
-				})
-				return map[string]string{"subscription_id": id}, 200, ""
-			})(ctx, from, msg)
-		},
-		OpcodeSubscribeActivityTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			if client.IsNativeBinary(msg) {
-				req, err := client.DecodeSubscribeTasksRequest(msg)
-				if err != nil {
-					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
-				}
-				en, st, em := scopeToken(req.AuthToken)
-				if em != "" {
-					return client.EncodeSubscribeTasksResponse("", st, em)
-				}
-				ns := req.Namespace
-				if ns == "" {
-					ns = defaultNS
-				}
-				id, err := en.disp.Subscribe(from, ns, req.TaskQueue, kindActivity)
-				if err != nil {
-					return client.EncodeSubscribeTasksResponse("", 400, err.Error())
-				}
-				ident := req.Identity
-				if ident == "" {
-					ident = from
-				}
-				en.workers.Register(Worker{
-					Identity: ident, Org: en.principal.Org, Namespace: ns, TaskQueue: req.TaskQueue,
-					SDKName: req.SDKName, SDKVersion: req.SDKVersion,
-				})
-				return client.EncodeSubscribeTasksResponse(id, 200, "")
+			subID, authTok, err := client.DecodeUnsubscribeTasksRequest(msg)
+			if err != nil {
+				return objectAck(0, err.Error(), 400)
 			}
-			return wrapPeer(func(en *engine, from string, req map[string]any) (any, uint32, string) {
-				ns := strOr(req, "namespace", defaultNS)
-				q := strOr(req, "task_queue", str(req, "taskQueue"))
-				id, err := en.disp.Subscribe(from, ns, q, kindActivity)
-				if err != nil {
-					return nil, 400, err.Error()
-				}
-				en.workers.Register(Worker{
-					Identity: strOr(req, "identity", from), Org: en.principal.Org, Namespace: ns, TaskQueue: q,
-					SDKName: str(req, "sdk_name"), SDKVersion: str(req, "sdk_version"),
-				})
-				return map[string]string{"subscription_id": id}, 200, ""
-			})(ctx, from, msg)
-		},
-		OpcodeUnsubscribeTasks: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			if client.IsNativeBinary(msg) {
-				subID, authTok, err := client.DecodeUnsubscribeTasksRequest(msg)
-				if err != nil {
-					return objectAck(0, err.Error(), 400)
-				}
-				en, st, em := scopeToken(authTok)
-				if em != "" {
-					return objectAck(0, em, st)
-				}
-				en.disp.Unsubscribe(subID)
-				return objectAck(0, "", 200)
+			en, st, em := scopeToken(authTok)
+			if em != "" {
+				return objectAck(0, em, st)
 			}
-			return wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-				id := strOr(req, "subscription_id", str(req, "subscriptionId"))
-				en.disp.Unsubscribe(id)
-				return map[string]bool{"ok": true}, 200, ""
-			})(ctx, from, msg)
+			en.disp.Unsubscribe(subID)
+			return objectAck(0, "", 200)
 		},
 
 		// ── responses (object-field frames, see client/worker_transport.go) ──
@@ -2790,48 +2504,72 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 		// so there is no mid-episode ScheduleActivity RPC (0x006B retired).
 		//
 		// 0x006D — child workflows ship in a follow-up.
-		client.OpcodeStartChildWorkflow: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			if client.IsNativeBinary(msg) {
-				return objectAck(0, "start_child_workflow: not yet implemented", 501)
-			}
-			return wrap(func(_ *engine, _ map[string]any) (any, uint32, string) {
-				return nil, 501, "start_child_workflow: not yet implemented"
-			})(ctx, from, msg)
+		client.OpcodeStartChildWorkflow: func(context.Context, string, *zap.Message) (*zap.Message, error) {
+			return objectAck(0, "start_child_workflow: not yet implemented", 501)
 		},
 
-		// 0x00C4 — worker → server query response (native binary ZAP + v1 JSON fallback).
-		OpcodeRespondQuery: func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-			if client.IsNativeBinary(msg) {
-				req, err := client.DecodeRespondQueryRequest(msg)
-				if err != nil {
-					return objectAck(0, err.Error(), 400)
-				}
-				en, st, em := scopeToken(req.AuthToken)
-				if em != "" {
-					return objectAck(0, em, st)
-				}
-				if req.Token == "" {
-					return objectAck(0, "token required", 400)
-				}
-				if !en.disp.CompleteQuery(req.Token, req.Result, req.Error) {
-					return objectAck(0, "query token not found", 404)
-				}
-				return objectAck(0, "", 200)
+		// 0x00C4 — worker → server query response.
+		OpcodeRespondQuery: func(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+			if !client.IsNativeBinary(msg) {
+				return objectAck(0, errNotBinary, 400)
 			}
-			return wrap(func(en *engine, req map[string]any) (any, uint32, string) {
-				token := strOr(req, "token", "")
-				if token == "" {
-					return nil, 400, "token required"
-				}
-				result, _ := decodeBytesField(req, "result")
-				errMsg := strOr(req, "error", "")
-				if !en.disp.CompleteQuery(token, result, errMsg) {
-					return nil, 404, "query token not found"
-				}
-				return map[string]bool{"ok": true}, 200, ""
-			})(ctx, from, msg)
+			req, err := client.DecodeRespondQueryRequest(msg)
+			if err != nil {
+				return objectAck(0, err.Error(), 400)
+			}
+			en, st, em := scopeToken(req.AuthToken)
+			if em != "" {
+				return objectAck(0, em, st)
+			}
+			if req.Token == "" {
+				return objectAck(0, "token required", 400)
+			}
+			if !en.disp.CompleteQuery(req.Token, req.Result, req.Error) {
+				return objectAck(0, "query token not found", 404)
+			}
+			return objectAck(0, "", 200)
 		},
 	}
+}
+
+const errNotBinary = "binary ZAP frame required"
+
+// typed serves one operation: it scopes the caller by the envelope's IAM
+// token, decodes the request and encodes the reply.
+func typed[T any, P interface {
+	*T
+	client.Message
+}](scope func(string) (*engine, uint32, string), fn func(*engine, string, P) (client.Message, uint32, string)) zap.Handler {
+	return func(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+		en, st, em := scope(client.DecodeEnvelopeAuthToken(msg))
+		if em != "" {
+			return envelope(nil, st, em)
+		}
+		req := P(new(T))
+		if err := client.Decode(msg.Root().Bytes(envelopeBody), req); err != nil {
+			return envelope(nil, 400, err.Error())
+		}
+		out, status, errMsg := fn(en, from, req)
+		var body []byte
+		if out != nil {
+			var err error
+			if body, err = client.Encode(out); err != nil {
+				return envelope(nil, 500, err.Error())
+			}
+		}
+		return envelope(body, status, errMsg)
+	}
+}
+
+// userData passes a caller's JSON value to the store unread.
+func userData(b []byte) (any, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	if !json.Valid(b) {
+		return nil, errors.New("argument is not valid JSON")
+	}
+	return json.RawMessage(b), nil
 }
 
 // ── object-field handlers for worker Respond / Heartbeat ──────────────
@@ -2842,6 +2580,15 @@ func zapHandlers(rootEn *engine, defaultNS string, validator *edge.Verifier, req
 func respondWorkflowHandler(en *engine) zap.Handler {
 	return func(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
 		token, commands := decodeRespondFrame(msg, client.FieldCommandsBytes)
+		// Decode before the token is consumed: a batch that cannot be read
+		// leaves the task owed instead of completing it with no commands.
+		var cmds []client.WorkflowCommand
+		if len(commands) > 0 {
+			var err error
+			if cmds, err = client.DecodeCommandsBinary(commands); err != nil {
+				return objectAck(0, err.Error(), 400)
+			}
+		}
 		t, ok := en.disp.CompleteWorkflowTask(token)
 		if !ok {
 			return objectAck(0, "task token not found", 404)
@@ -2850,56 +2597,6 @@ func respondWorkflowHandler(en *engine) zap.Handler {
 		// store partition rootEn cannot see. The root principal (unscoped /
 		// loopback) makes As a no-op, so the in-process path is unchanged.
 		oe := en.As(t.principal)
-		// Apply the decider's command batch. Native binary ZAP (version 2)
-		// is preferred (zero JSON, zero base64); v1 JSON envelope stays
-		// decoded for rolling-upgrade / TypeScript SDK workers.
-		var cmds []client.WorkflowCommand
-		if len(commands) > 0 {
-			if client.IsFramedZAP(commands) {
-				if decoded, err := client.DecodeCommandsBinary(commands); err == nil {
-					cmds = decoded
-				}
-			} else {
-				var env struct {
-					Version  int8 `json:"v"`
-					Commands []struct {
-						Kind            int8                    `json:"kind"`
-						Result          []byte                  `json:"result,omitempty"`
-						Failure         []byte                  `json:"failure,omitempty"`
-						Seq             int                     `json:"seq,omitempty"`
-						ActivityType    string                  `json:"activityType,omitempty"`
-						WorkflowType    string                  `json:"workflowType,omitempty"`
-						ChildWorkflowId string                  `json:"childWorkflowId,omitempty"`
-						Input           []byte                  `json:"input,omitempty"`
-						TaskQueue       string                  `json:"taskQueue,omitempty"`
-						SearchAttrs     map[string]any          `json:"searchAttrs,omitempty"`
-						StartToCloseMs  int64                   `json:"startToCloseMs,omitempty"`
-						HeartbeatMs     int64                   `json:"heartbeatMs,omitempty"`
-						RetryPolicy     *client.RetryPolicyJSON `json:"retryPolicy,omitempty"`
-					} `json:"cmds"`
-				}
-				if json.Unmarshal(commands, &env) == nil {
-					cmds = make([]client.WorkflowCommand, len(env.Commands))
-					for i, c := range env.Commands {
-						cmds[i] = client.WorkflowCommand{
-							Kind:            c.Kind,
-							Result:          c.Result,
-							Failure:         c.Failure,
-							Seq:             c.Seq,
-							ActivityType:    c.ActivityType,
-							WorkflowType:    c.WorkflowType,
-							ChildWorkflowID: c.ChildWorkflowId,
-							Input:           c.Input,
-							TaskQueue:       c.TaskQueue,
-							SearchAttrs:     c.SearchAttrs,
-							StartToCloseMs:  c.StartToCloseMs,
-							HeartbeatMs:     c.HeartbeatMs,
-							RetryPolicy:     c.RetryPolicy,
-						}
-					}
-				}
-			}
-		}
 		unlock := oe.lockRun(t.ns, t.workflowID, t.runID)
 		defer unlock()
 		// A decision handed out again since this one (a signal or an activity's
@@ -3007,57 +2704,7 @@ func objectAck(cancelRequested uint8, errMsg string, status uint32) (*zap.Messag
 	return zap.Parse(b.Finish())
 }
 
-// decodeBytesField pulls a base64-encoded []byte field out of the
-// generic map[string]any decode. Go's default JSON unmarshal yields a
-// string for []byte fields; we round-trip via base64 to recover the
-// original bytes. Empty / missing → nil, nil.
-func decodeBytesField(req map[string]any, key string) ([]byte, error) {
-	v, ok := req[key]
-	if !ok || v == nil {
-		return nil, nil
-	}
-	s, ok := v.(string)
-	if !ok {
-		// Numbers / objects come through as the marshaled form — re-encode.
-		return json.Marshal(v)
-	}
-	if s == "" {
-		return nil, nil
-	}
-	// Encoded as base64 (Go json default for []byte).
-	dec, err := base64DecodeStd(s)
-	if err == nil {
-		return dec, nil
-	}
-	// Some callers pass the raw string; fall back to its bytes.
-	return []byte(s), nil
-}
-
-func base64DecodeStd(s string) ([]byte, error) {
-	return base64Std.DecodeString(s)
-}
-
-func int64Field(req map[string]any, key string) int64 {
-	v, ok := req[key]
-	if !ok || v == nil {
-		return 0
-	}
-	switch x := v.(type) {
-	case float64:
-		return int64(x)
-	case int64:
-		return x
-	case int:
-		return int64(x)
-	case json.Number:
-		if n, err := x.Int64(); err == nil {
-			return n
-		}
-	}
-	return 0
-}
-
-// ── envelope (ZAP single-field JSON shape) ─────────────────────────
+// ── envelope ───────────────────────────────────────────────────────
 
 const (
 	envelopeBody       = client.EnvelopeBody
@@ -3076,74 +2723,72 @@ func envelope(body []byte, status uint32, errMsg string) (*zap.Message, error) {
 	return zap.Parse(b.Finish())
 }
 
-// scheduleFromSDK reads the SDK's createScheduleRequest into a Schedule. The
-// action's input is what every fire hands the workflow, so it is carried with
-// the type and the queue.
-func scheduleFromSDK(req map[string]any, defaultNS string) Schedule {
-	id, _ := req["schedule_id"].(string)
-	if id == "" {
-		id, _ = req["scheduleId"].(string)
+// applySchedule sets what a client's schedule carries on s, keeping the rest.
+func applySchedule(s *Schedule, in *client.Schedule) {
+	s.Spec = ScheduleSpec{CronString: in.Spec.Cron}
+	if in.Spec.Interval > 0 {
+		s.Spec.Interval = append(s.Spec.Interval, struct {
+			Interval string `json:"interval"`
+			Phase    string `json:"phase,omitempty"`
+		}{Interval: in.Spec.Interval.String()})
 	}
-	ns, _ := req["namespace"].(string)
-	if ns == "" {
-		ns = defaultNS
+	s.Action.WorkflowType.Name = in.Action.WorkflowType
+	s.Action.TaskQueue = in.Action.TaskQueue
+	s.Action.Input = nil
+	if len(in.Action.Input) > 0 {
+		s.Action.Input = in.Action.Input
 	}
-	s := Schedule{ScheduleId: id, Namespace: ns}
-	sched, ok := req["schedule"].(map[string]any)
-	if !ok {
-		return s
+	s.State.Paused = in.Paused
+}
+
+func scheduleMessage(s *Schedule) client.Schedule {
+	out := client.Schedule{
+		ID:     s.ScheduleId,
+		Spec:   client.ScheduleSpec{Cron: s.Spec.CronString},
+		Action: client.ScheduleAction{WorkflowType: s.Action.WorkflowType.Name, TaskQueue: s.Action.TaskQueue},
+		Paused: s.State.Paused,
 	}
-	if spec, ok := sched["spec"].(map[string]any); ok {
-		if cron, ok := spec["cron"].([]any); ok {
-			for _, c := range cron {
-				if cs, ok := c.(string); ok {
-					s.Spec.CronString = append(s.Spec.CronString, cs)
-				}
-			}
-		}
-		if iv, ok := spec["interval"]; ok {
-			// The engine fires interval schedules (engine.go scheduleNext);
-			// decode straight into the spec's interval entries via their json tags.
-			raw, _ := json.Marshal(iv)
-			_ = json.Unmarshal(raw, &s.Spec.Interval)
-		}
-		if ms := int64Field(spec, "interval_ms"); ms > 0 {
-			// Match pkg/sdk/client/schedule.go's ms-on-the-wire contract so SDK
-			// interval schedules are decoded into the engine's interval entries.
-			s.Spec.Interval = append(s.Spec.Interval, struct {
-				Interval string `json:"interval"`
-				Phase    string `json:"phase,omitempty"`
-			}{
-				Interval: (time.Duration(ms) * time.Millisecond).String(),
-			})
-		}
+	if len(s.Spec.Interval) > 0 {
+		out.Spec.Interval, _ = time.ParseDuration(s.Spec.Interval[0].Interval)
 	}
-	if action, ok := sched["action"].(map[string]any); ok {
-		s.Action.WorkflowType.Name, _ = action["workflow_type"].(string)
-		s.Action.ActivityType.Name, _ = action["activity_type"].(string)
-		if s.Action.ActivityType.Name == "" {
-			if at, ok := action["activityType"].(map[string]any); ok {
-				s.Action.ActivityType.Name, _ = at["name"].(string)
-			}
-		}
-		s.Action.TaskQueue, _ = action["task_queue"].(string)
-		if s.Action.TaskQueue == "" {
-			s.Action.TaskQueue, _ = action["taskQueue"].(string)
-		}
-		s.Action.Input = action["input"]
-		s.Action.ScheduleToCloseTimeout, _ = action["schedule_to_close_timeout"].(string)
-		s.Action.StartToCloseTimeout, _ = action["start_to_close_timeout"].(string)
-		s.Action.HeartbeatTimeout, _ = action["heartbeat_timeout"].(string)
-		if rpRaw, ok := action["retry_policy"]; ok && rpRaw != nil {
-			raw, _ := json.Marshal(rpRaw)
-			var rp RetryPolicy
-			if json.Unmarshal(raw, &rp) == nil {
-				s.Action.RetryPolicy = &rp
-			}
-		}
+	out.Action.Input, _ = s.Action.Input.([]any)
+	return out
+}
+
+var workflowStatus = map[string]client.WorkflowStatus{
+	"WORKFLOW_EXECUTION_STATUS_RUNNING":          client.WorkflowStatusRunning,
+	"WORKFLOW_EXECUTION_STATUS_COMPLETED":        client.WorkflowStatusCompleted,
+	"WORKFLOW_EXECUTION_STATUS_FAILED":           client.WorkflowStatusFailed,
+	"WORKFLOW_EXECUTION_STATUS_CANCELED":         client.WorkflowStatusCanceled,
+	"WORKFLOW_EXECUTION_STATUS_TERMINATED":       client.WorkflowStatusTerminated,
+	"WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW": client.WorkflowStatusContinuedAsNew,
+}
+
+func workflowMessage(wf *WorkflowExecution) client.WorkflowExecutionInfo {
+	out := client.WorkflowExecutionInfo{
+		WorkflowID:    wf.Execution.WorkflowId,
+		RunID:         wf.Execution.RunId,
+		WorkflowType:  wf.Type.Name,
+		Status:        workflowStatus[wf.Status],
+		HistoryLength: wf.HistoryLen,
+		TaskQueue:     wf.TaskQueue,
 	}
-	if p, ok := sched["paused"].(bool); ok {
-		s.State.Paused = p
-	}
-	return s
+	out.StartTime, _ = time.Parse(time.RFC3339Nano, wf.StartTime)
+	out.CloseTime, _ = time.Parse(time.RFC3339Nano, wf.CloseTime)
+	return out
+}
+
+var namespaceState = map[string]client.NamespaceState{
+	"NAMESPACE_STATE_REGISTERED": client.NamespaceStateRegistered,
+	"NAMESPACE_STATE_DEPRECATED": client.NamespaceStateDeprecated,
+	"NAMESPACE_STATE_DELETED":    client.NamespaceStateDeleted,
+}
+
+func namespaceMessage(n *Namespace) client.Namespace {
+	i := n.NamespaceInfo
+	out := client.Namespace{Info: client.NamespaceInfo{
+		Name: i.Name, State: namespaceState[i.State], Description: i.Description, OwnerEmail: i.OwnerEmail,
+	}}
+	out.Config.Retention, _ = time.ParseDuration(n.Config.WorkflowExecutionRetentionTtl)
+	return out
 }

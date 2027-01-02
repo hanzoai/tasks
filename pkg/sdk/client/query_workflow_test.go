@@ -10,16 +10,16 @@ import (
 )
 
 // TestQueryWorkflowOpcode confirms 0x0067 is used on the outbound
-// frame and the JSON body carries namespace + execution + query_type.
+// frame and the body carries the run and the query type.
 func TestQueryWorkflowOpcode(t *testing.T) {
 	t.Parallel()
 	st := &stubTransport{
-		dynamicReply: func(op uint16, _ []byte) (map[string]any, uint32, string, error) {
+		dynamicReply: func(op uint16, _ []byte) (Message, uint32, string, error) {
 			if op != opQueryWorkflow {
 				return nil, 0, "", errors.New("wrong opcode")
 			}
 			result, _ := json.Marshal(map[string]any{"pending": 3})
-			return map[string]any{"result": result}, 0, "", nil
+			return &QueryResponse{Result: result}, 0, "", nil
 		},
 	}
 	c, _ := Dial(Options{Namespace: "billing", Transport: st})
@@ -45,18 +45,12 @@ func TestQueryWorkflowOpcode(t *testing.T) {
 		t.Fatalf("opcode = 0x%04x, want 0x%04x", st.gotOp, opQueryWorkflow)
 	}
 
-	var req map[string]any
+	var req WorkflowRequest
 	if err := decodeStubRequestBody(st.gotBody, &req); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if req["workflow_id"] != "wf-1" {
-		t.Fatalf("workflow_id = %v", req["workflow_id"])
-	}
-	if req["run_id"] != "run-1" {
-		t.Fatalf("run_id = %v", req["run_id"])
-	}
-	if req["query_type"] != "getBalance" {
-		t.Fatalf("query_type = %v", req["query_type"])
+	if req.WorkflowID != "wf-1" || req.RunID != "run-1" || req.Name != "getBalance" || string(req.Input) != "[1]" {
+		t.Fatalf("request = %+v", req)
 	}
 }
 
@@ -64,7 +58,7 @@ func TestQueryWorkflowOpcode(t *testing.T) {
 // HasValue=false when the server answers with no result payload.
 func TestQueryWorkflowEmptyResult(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &QueryResponse{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	ev, err := c.QueryWorkflow(context.Background(), "wf", "", "q")
@@ -79,7 +73,7 @@ func TestQueryWorkflowEmptyResult(t *testing.T) {
 // TestQueryWorkflowRequiresWorkflowID rejects empty workflowID.
 func TestQueryWorkflowRequiresWorkflowID(t *testing.T) {
 	t.Parallel()
-	st := &stubTransport{respBody: map[string]any{}}
+	st := &stubTransport{resp: &QueryResponse{}}
 	c, _ := Dial(Options{Transport: st})
 	defer c.Close()
 	if _, err := c.QueryWorkflow(context.Background(), "", "", "q"); err == nil {

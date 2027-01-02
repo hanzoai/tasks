@@ -308,6 +308,9 @@ Boot proof: `tasksd --zap :9999 --http :7243` listens on both,
 serves `/healthz`, `/v1/tasks/health`, `/_/tasks/*` (UI), responds to
 ZAP opcodes 0x0050–0x00A5 from `pkg/sdk/client`.
 
+Request and response bodies are typed ZAP messages (`pkg/sdk/client/message.go`);
+new fields go at the end. JSON on the wire is only the caller's own data.
+
 The native engine is built and GREEN (see "## Durable Engine" below for
 the true current state and the Phase-2 event-sourced design). Only one
 opcode still returns 501: `OpcodeStartChildWorkflow` (0x006D). Everything

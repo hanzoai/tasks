@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,11 +20,6 @@ import (
 // ZAP opcodes owned by this client. 0x0050-0x005F are reserved for the
 // legacy pkg/tasks submit/schedule surface; do not reuse. Every new RPC
 // must append a fresh opcode — never rebind an existing one.
-//
-// v1 wire note: request/response bodies are a single bytes field (field
-// offset 0) holding a JSON document that matches the corresponding
-// struct in schema/tasks.zap. Native ZAP serde replaces JSON in a
-// follow-up without changing opcodes.
 const (
 	opStartWorkflow           uint16 = 0x0060
 	opSignalWorkflow          uint16 = 0x0061
@@ -51,12 +45,12 @@ const (
 	opHealth uint16 = 0x0090
 )
 
-// ZAP field offsets for the single-field JSON envelope used by the v1
-// wire. Both request and response objects use the same layout:
+// Field offsets of the request and response envelope. The body is a typed
+// Message; see message.go.
 //
-//	field 0: Bytes — JSON-encoded body
+//	field 0: Bytes — body
 //	field 8: Uint32 — status code (0 / 200 success; other = error)
-//	field 12: Bytes — error detail (human-readable, only on non-zero status)
+//	field 12: Bytes — error detail (only on non-zero status)
 const (
 	envelopeBody       = EnvelopeBody
 	envelopeStatus     = EnvelopeStatus
@@ -72,11 +66,9 @@ const (
 //
 // Call is frame-in / frame-out:
 //   - body is the caller's request payload bytes. For user-facing
-//     RPCs the body is a plain JSON document that the client wraps
-//     in the ZAP envelope declared by envelopeBody/envelopeStatus/
-//     envelopeError before invoking the transport. For worker RPCs
-//     the body is a self-framed ZAP object emitted by the worker
-//     transport's encoders.
+//     RPCs it is an encoded Message, which the transport wraps in the
+//     envelope. For worker RPCs it is a self-framed ZAP object emitted
+//     by the worker transport's encoders.
 //   - opcode is stamped on the ZAP flags of the outgoing frame by
 //     the default transport. A caller that already builds a complete
 //     ZAP frame (like the worker) can pass the body bytes verbatim —
@@ -92,8 +84,7 @@ type Transport interface {
 	Call(ctx context.Context, opcode uint16, body []byte) (respFrame []byte, err error)
 
 	// Handle registers a callback for server-pushed messages on
-	// opcode. fn receives the source peer ID and the JSON payload
-	// extracted from the incoming envelope. Used by the worker to
+	// opcode. fn receives the source peer ID and the pushed frame. Used by the worker to
 	// receive Deliver{Workflow,Activity}Task and DeliverActivityResult
 	// pushes that the server initiates after a Subscribe call.
 	//
@@ -219,10 +210,10 @@ type CheckHealthRequest struct{}
 // CheckHealthResponse reports the backend's liveness.
 type CheckHealthResponse struct {
 	// Service is the opaque backend identifier ("hanzo-tasks").
-	Service string `json:"service"`
+	Service string
 	// Status is "ok" when the frontend is healthy, anything else on
 	// degradation.
-	Status string `json:"status"`
+	Status string
 }
 
 // ErrClosed is returned by RPCs issued on a Client after Close.
@@ -299,11 +290,10 @@ func (c *clientImpl) Close() {
 	})
 }
 
-// roundTrip performs a JSON-over-ZAP round trip for a single opcode.
-// req is marshalled to JSON and stuffed into the envelope; the response
-// body JSON is decoded into resp (if non-nil). Any non-zero server
-// status becomes a Go error with the detail appended.
-func (c *clientImpl) roundTrip(ctx context.Context, opcode uint16, req, resp any) error {
+// roundTrip sends req on opcode and decodes the response body into resp (if
+// non-nil). Any non-zero server status becomes a Go error with the detail
+// appended.
+func (c *clientImpl) roundTrip(ctx context.Context, opcode uint16, req, resp Message) error {
 	c.mu.RLock()
 	if c.closed {
 		c.mu.RUnlock()
@@ -311,9 +301,9 @@ func (c *clientImpl) roundTrip(ctx context.Context, opcode uint16, req, resp any
 	}
 	c.mu.RUnlock()
 
-	body, err := json.Marshal(req)
+	body, err := Encode(req)
 	if err != nil {
-		return fmt.Errorf("marshal request: %w", err)
+		return err
 	}
 
 	if c.callTimeout > 0 {
@@ -336,15 +326,15 @@ func (c *clientImpl) roundTrip(ctx context.Context, opcode uint16, req, resp any
 	}
 
 	if resp != nil && len(payload) > 0 {
-		if err := json.Unmarshal(payload, resp); err != nil {
+		if err := Decode(payload, resp); err != nil {
 			return fmt.Errorf("decode response body 0x%04x: %w", opcode, err)
 		}
 	}
 	return nil
 }
 
-// encodeEnvelope wraps a JSON body in the single-field ZAP envelope used
-// by the v1 wire and flags the message with the target opcode.
+// encodeEnvelope wraps body in the envelope and flags the message with the
+// target opcode.
 func encodeEnvelope(opcode uint16, body []byte) ([]byte, error) {
 	b := zap.NewBuilder(len(body) + envelopeObjectSize + 32)
 	obj := b.StartObject(envelopeObjectSize)
@@ -413,10 +403,7 @@ func newZAPTransport(addr string, dialTimeout time.Duration, nodeID string, toke
 	return &zapTransport{node: node, peer: peer, token: token}, nil
 }
 
-// zapMagic is the ZAP frame magic ("ZAP\x00"). Used to detect whether
-// the body handed to Call is already a complete frame (worker path) or
-// a raw JSON body that needs to be wrapped in the client envelope
-// (user-facing RPC path).
+// zapMagic is the ZAP frame magic ("ZAP\x00").
 var zapMagic = []byte{'Z', 'A', 'P', 0}
 
 // isFramedZAP reports whether body is already a complete ZAP frame — the worker
@@ -437,7 +424,7 @@ func (t *zapTransport) Call(ctx context.Context, opcode uint16, body []byte) ([]
 	}
 	var frame []byte
 	var err error
-	if isFramedZAP(body) {
+	if isFramedZAP(body) && !isMessage(body) {
 		if tok != "" {
 			body, err = AttachBinaryAuthToken(opcode, body, tok)
 			if err != nil {
@@ -467,18 +454,14 @@ func (t *zapTransport) Call(ctx context.Context, opcode uint16, body []byte) ([]
 	return out, nil
 }
 
-// FrameBody returns a complete ZAP frame with opcode in the high byte
-// of the flags. If body is already a framed ZAP object (worker path),
-// FrameBody re-stamps the high byte to opcode while preserving any
-// low-byte wire flags (e.g. FlagNativeBinary). If body is raw payload
-// bytes (user-facing RPC path), FrameBody wraps body in the client
-// envelope declared by envelopeBody / envelopeStatus / envelopeError.
+// FrameBody returns a complete ZAP frame with opcode in the high byte of the
+// flags. A worker frame is re-stamped, keeping its low-byte flags; an encoded
+// Message or other body is wrapped in the envelope.
 //
-// Exported so that pkg/sdk/inproc can produce the same on-the-wire
-// shape as the network transport before handing the parsed message to
-// the frontend's dispatch table.
+// Exported so that pkg/sdk/inproc produces the same on-the-wire shape as the
+// network transport.
 func FrameBody(opcode uint16, body []byte) ([]byte, error) {
-	if len(body) >= 8 && string(body[:len(zapMagic)]) == string(zapMagic) {
+	if len(body) >= 8 && isFramedZAP(body) && !isMessage(body) {
 		// Already a ZAP frame. Copy and re-stamp opcode in the high byte
 		// while preserving low-byte wire flags (FlagNativeBinary, etc.).
 		out := make([]byte, len(body))
@@ -492,10 +475,8 @@ func FrameBody(opcode uint16, body []byte) ([]byte, error) {
 	return encodeEnvelope(opcode, body)
 }
 
-// Handle registers a luxfi/zap.Handler that forwards incoming server-pushed
-// deliveries to fn. Native binary ZAP frames (FlagNativeBinary) are passed
-// verbatim so the worker transport decodes zero-copy; legacy JSON envelopes
-// unwrap envelopeBody. The handler returns an empty 200 envelope ack.
+// Handle registers a handler for server-pushed frames. fn gets a copy of the
+// frame; the handler acks with an empty envelope.
 func (t *zapTransport) Handle(opcode uint16, fn func(from string, body []byte)) {
 	if t == nil || t.node == nil || fn == nil {
 		return
@@ -504,17 +485,12 @@ func (t *zapTransport) Handle(opcode uint16, fn func(from string, body []byte)) 
 		fmt.Fprintf(os.Stderr, "WORKER Handle register opcode=0x%04x\n", opcode)
 	}
 	t.node.Handle(opcode, func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
-		var src []byte
-		if IsNativeBinary(msg) {
-			src = msg.Bytes()
-		} else {
-			src = msg.Root().Bytes(envelopeBody)
-		}
 		// Copy out — msg is owned by the receive loop.
+		src := msg.Bytes()
 		payload := make([]byte, len(src))
 		copy(payload, src)
 		if dbgWorkerHandle {
-			fmt.Fprintf(os.Stderr, "WORKER Handle invoked opcode=0x%04x from=%s body_len=%d binary=%v\n", opcode, from, len(payload), IsNativeBinary(msg))
+			fmt.Fprintf(os.Stderr, "WORKER Handle invoked opcode=0x%04x from=%s body_len=%d\n", opcode, from, len(payload))
 		}
 		fn(from, payload)
 		ackFrame, err := encodeEnvelope(opcode, nil)

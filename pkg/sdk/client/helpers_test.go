@@ -1,8 +1,6 @@
 package client
 
 import (
-	"encoding/json"
-
 	"lux.network/zap"
 )
 
@@ -21,11 +19,8 @@ func encodeTestResponseFrame(opcode uint16, status uint32, detail string, body [
 	return b.FinishWithFlags(uint16(opcode) << 8)
 }
 
-// decodeStubRequestBody decodes the JSON body that clientImpl.roundTrip
-// hands to Transport.Call. Requests are delivered to Transport as raw
-// JSON bytes (the envelope is applied inside the zapTransport Call
-// implementation), so tests can inspect the payload without parsing a
-// ZAP frame.
-func decodeStubRequestBody(body []byte, out any) error {
-	return json.Unmarshal(body, out)
+// decodeStubRequestBody decodes the typed body a client call handed the
+// transport (the envelope is applied inside zapTransport.Call).
+func decodeStubRequestBody(body []byte, out Message) error {
+	return Decode(body, out)
 }

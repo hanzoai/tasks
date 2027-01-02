@@ -43,18 +43,18 @@ type WorkflowRunGetOptions struct {
 }
 
 // WorkflowExecutionInfo mirrors schema/tasks.zap WorkflowExecutionInfo
-// for the v1 JSON wire. Exported so callers of DescribeWorkflow /
-// ListWorkflows can inspect the result without pulling upstream types.
+// Exported so callers of DescribeWorkflow / ListWorkflows can inspect the
+// result without pulling upstream types.
 type WorkflowExecutionInfo struct {
-	WorkflowID    string         `json:"workflow_id"`
-	RunID         string         `json:"run_id"`
-	WorkflowType  string         `json:"workflow_type"`
-	StartTime     time.Time      `json:"start_time,omitempty"`
-	CloseTime     time.Time      `json:"close_time,omitempty"`
-	Status        WorkflowStatus `json:"status"`
-	HistoryLength int64          `json:"history_length"`
-	TaskQueue     string         `json:"task_queue,omitempty"`
-	Memo          map[string]any `json:"memo,omitempty"`
+	WorkflowID    string
+	RunID         string
+	WorkflowType  string
+	StartTime     time.Time
+	CloseTime     time.Time
+	Status        WorkflowStatus
+	HistoryLength int64
+	TaskQueue     string
+	Memo          map[string]any
 }
 
 // WorkflowStatus mirrors the `status` Int8 in schema/tasks.zap.
@@ -73,80 +73,50 @@ const (
 
 // ListWorkflowsResponse is returned by ListWorkflows.
 type ListWorkflowsResponse struct {
-	Executions    []WorkflowExecutionInfo `json:"executions"`
-	NextPageToken []byte                  `json:"next_page_token,omitempty"`
+	Executions    []WorkflowExecutionInfo
+	NextPageToken []byte
 }
 
-// startWorkflowRequest is the v1 JSON shape mapped onto schema/tasks.zap
-// StartWorkflowRequest. Native ZAP serde replaces JSON in a follow-up.
-type startWorkflowRequest struct {
-	Namespace    string         `json:"namespace"`
-	WorkflowID   string         `json:"workflow_id"`
-	WorkflowType string         `json:"workflow_type"`
-	TaskQueue    string         `json:"task_queue"`
-	Input        []any          `json:"input,omitempty"`
-	RetryPolicy  *retryPolicy   `json:"retry_policy,omitempty"`
-	Timeouts     timeouts       `json:"timeouts,omitempty"`
-	Memo         map[string]any `json:"memo,omitempty"`
-	CronSchedule string         `json:"cron_schedule,omitempty"`
-	Identity     string         `json:"identity,omitempty"`
+// userData encodes a caller's value; no value is no bytes.
+func userData(v any) ([]byte, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("hanzo/tasks/client: encode argument: %w", err)
+	}
+	return b, nil
 }
 
-type retryPolicy struct {
-	InitialIntervalMs      int64    `json:"initial_interval_ms,omitempty"`
-	BackoffCoefficient     float64  `json:"backoff_coefficient,omitempty"`
-	MaximumIntervalMs      int64    `json:"maximum_interval_ms,omitempty"`
-	MaximumAttempts        int32    `json:"maximum_attempts,omitempty"`
-	NonRetryableErrorTypes []string `json:"non_retryable_error_types,omitempty"`
-}
-
-type timeouts struct {
-	WorkflowExecutionMs int64 `json:"workflow_execution_ms,omitempty"`
-	WorkflowRunMs       int64 `json:"workflow_run_ms,omitempty"`
-	WorkflowTaskMs      int64 `json:"workflow_task_ms,omitempty"`
-}
-
-type startWorkflowResponse struct {
-	RunID string `json:"run_id"`
-}
-
-type signalWorkflowRequest struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id,omitempty"`
-	SignalName string `json:"signal_name"`
-	Input      any    `json:"input,omitempty"`
-}
-
-type cancelWorkflowRequest struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-}
-
-type terminateWorkflowRequest struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-}
-
-type describeWorkflowRequest struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id,omitempty"`
-}
-
-type describeWorkflowResponse struct {
-	Info WorkflowExecutionInfo `json:"info"`
-}
-
-type listWorkflowsRequest struct {
-	Namespace     string `json:"namespace"`
-	Query         string `json:"query,omitempty"`
-	PageSize      int32  `json:"page_size,omitempty"`
-	NextPageToken []byte `json:"next_page_token,omitempty"`
+// startRequest builds the body shared by start and signal-with-start. The
+// server has no retry policy, timeouts or cron for a start, so opts' are not
+// sent.
+func (c *clientImpl) startRequest(opts StartWorkflowOptions, workflow any, args []any) (*StartWorkflowRequest, error) {
+	if opts.TaskQueue == "" {
+		return nil, errors.New("hanzo/tasks/client: StartWorkflowOptions.TaskQueue is required")
+	}
+	wfType, err := workflowTypeName(workflow)
+	if err != nil {
+		return nil, err
+	}
+	req := &StartWorkflowRequest{
+		Namespace:    c.namespace,
+		WorkflowID:   opts.ID,
+		WorkflowType: wfType,
+		TaskQueue:    opts.TaskQueue,
+	}
+	if len(args) > 0 {
+		if req.Input, err = userData(args); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Memo) > 0 {
+		if req.Memo, err = userData(opts.Memo); err != nil {
+			return nil, err
+		}
+	}
+	return req, nil
 }
 
 // ExecuteWorkflow implements Client.
@@ -156,40 +126,12 @@ func (c *clientImpl) ExecuteWorkflow(
 	workflow any,
 	args ...any,
 ) (WorkflowRun, error) {
-	if opts.TaskQueue == "" {
-		return nil, errors.New("hanzo/tasks/client: StartWorkflowOptions.TaskQueue is required")
-	}
-	wfType, err := workflowTypeName(workflow)
+	req, err := c.startRequest(opts, workflow, args)
 	if err != nil {
 		return nil, err
 	}
 
-	req := startWorkflowRequest{
-		Namespace:    c.namespace,
-		WorkflowID:   opts.ID,
-		WorkflowType: wfType,
-		TaskQueue:    opts.TaskQueue,
-		Input:        args,
-		CronSchedule: opts.CronSchedule,
-		Memo:         opts.Memo,
-		Identity:     c.identity,
-		Timeouts: timeouts{
-			WorkflowExecutionMs: opts.WorkflowExecutionTimeout.Milliseconds(),
-			WorkflowRunMs:       opts.WorkflowRunTimeout.Milliseconds(),
-			WorkflowTaskMs:      opts.WorkflowTaskTimeout.Milliseconds(),
-		},
-	}
-	if rp := opts.RetryPolicy; rp != nil {
-		req.RetryPolicy = &retryPolicy{
-			InitialIntervalMs:      rp.InitialInterval.Milliseconds(),
-			BackoffCoefficient:     rp.BackoffCoefficient,
-			MaximumIntervalMs:      rp.MaximumInterval.Milliseconds(),
-			MaximumAttempts:        rp.MaximumAttempts,
-			NonRetryableErrorTypes: append([]string(nil), rp.NonRetryableErrorTypes...),
-		}
-	}
-
-	var resp startWorkflowResponse
+	var resp WorkflowResponse
 	if err := c.roundTrip(ctx, opStartWorkflow, req, &resp); err != nil {
 		return nil, err
 	}
@@ -214,14 +156,17 @@ func (c *clientImpl) SignalWorkflow(
 	if signalName == "" {
 		return errors.New("hanzo/tasks/client: signalName is required")
 	}
-	req := signalWorkflowRequest{
+	input, err := userData(arg)
+	if err != nil {
+		return err
+	}
+	return c.roundTrip(ctx, opSignalWorkflow, &WorkflowRequest{
 		Namespace:  c.namespace,
 		WorkflowID: workflowID,
 		RunID:      runID,
-		SignalName: signalName,
-		Input:      arg,
-	}
-	return c.roundTrip(ctx, opSignalWorkflow, req, nil)
+		Name:       signalName,
+		Input:      input,
+	}, nil)
 }
 
 // CancelWorkflow implements Client.
@@ -229,7 +174,7 @@ func (c *clientImpl) CancelWorkflow(ctx context.Context, workflowID, runID strin
 	if workflowID == "" {
 		return errors.New("hanzo/tasks/client: workflowID is required")
 	}
-	req := cancelWorkflowRequest{
+	req := &WorkflowRequest{
 		Namespace:  c.namespace,
 		WorkflowID: workflowID,
 		RunID:      runID,
@@ -242,7 +187,7 @@ func (c *clientImpl) TerminateWorkflow(ctx context.Context, workflowID, runID, r
 	if workflowID == "" {
 		return errors.New("hanzo/tasks/client: workflowID is required")
 	}
-	req := terminateWorkflowRequest{
+	req := &WorkflowRequest{
 		Namespace:  c.namespace,
 		WorkflowID: workflowID,
 		RunID:      runID,
@@ -256,27 +201,22 @@ func (c *clientImpl) DescribeWorkflow(ctx context.Context, workflowID, runID str
 	if workflowID == "" {
 		return nil, errors.New("hanzo/tasks/client: workflowID is required")
 	}
-	req := describeWorkflowRequest{
+	req := &WorkflowRequest{
 		Namespace:  c.namespace,
 		WorkflowID: workflowID,
 		RunID:      runID,
 	}
-	var resp describeWorkflowResponse
-	if err := c.roundTrip(ctx, opDescribeWorkflow, req, &resp); err != nil {
+	var out WorkflowExecutionInfo
+	if err := c.roundTrip(ctx, opDescribeWorkflow, req, &out); err != nil {
 		return nil, err
 	}
-	out := resp.Info
 	return &out, nil
 }
 
 // ListWorkflows implements Client.
 func (c *clientImpl) ListWorkflows(ctx context.Context, query string, pageSize int32, nextPageToken []byte) (*ListWorkflowsResponse, error) {
-	req := listWorkflowsRequest{
-		Namespace:     c.namespace,
-		Query:         query,
-		PageSize:      pageSize,
-		NextPageToken: nextPageToken,
-	}
+	// The server returns every run: query and paging are not applied.
+	req := &NamespaceRequest{Namespace: c.namespace}
 	var resp ListWorkflowsResponse
 	if err := c.roundTrip(ctx, opListWorkflows, req, &resp); err != nil {
 		return nil, err
@@ -365,39 +305,6 @@ func (r *workflowRunImpl) GetWithOptions(ctx context.Context, valuePtr any, opts
 	}
 }
 
-// signalWithStartWorkflowRequest is the v1 JSON shape for opcode
-// 0x0066. It is the union of startWorkflowRequest plus signalName /
-// signalInput — the frontend handler decodes it as
-// signalWithStartReq in service/frontend/zap_handler.go.
-type signalWithStartWorkflowRequest struct {
-	Namespace    string         `json:"namespace"`
-	WorkflowID   string         `json:"workflow_id"`
-	WorkflowType string         `json:"workflow_type"`
-	TaskQueue    string         `json:"task_queue"`
-	Input        []any          `json:"input,omitempty"`
-	RetryPolicy  *retryPolicy   `json:"retry_policy,omitempty"`
-	Timeouts     timeouts       `json:"timeouts,omitempty"`
-	Memo         map[string]any `json:"memo,omitempty"`
-	CronSchedule string         `json:"cron_schedule,omitempty"`
-	Identity     string         `json:"identity,omitempty"`
-	SignalName   string         `json:"signal_name"`
-	SignalInput  any            `json:"signal_input,omitempty"`
-}
-
-// queryWorkflowRequest is the v1 JSON shape for opcode 0x0067.
-type queryWorkflowRequest struct {
-	Namespace  string `json:"namespace"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id,omitempty"`
-	QueryType  string `json:"query_type"`
-	QueryArgs  []any  `json:"query_args,omitempty"`
-}
-
-// queryWorkflowResponse mirrors the frontend handler's queryResp.
-type queryWorkflowResponse struct {
-	Result []byte `json:"result,omitempty"`
-}
-
 // SignalWithStartWorkflow implements Client. Opcode 0x0066.
 func (c *clientImpl) SignalWithStartWorkflow(
 	ctx context.Context,
@@ -413,42 +320,16 @@ func (c *clientImpl) SignalWithStartWorkflow(
 	if signalName == "" {
 		return nil, errors.New("hanzo/tasks/client: signalName is required")
 	}
-	if opts.TaskQueue == "" {
-		return nil, errors.New("hanzo/tasks/client: StartWorkflowOptions.TaskQueue is required")
-	}
-	wfType, err := workflowTypeName(workflow)
+	req, err := c.startRequest(opts, workflow, workflowArgs)
 	if err != nil {
 		return nil, err
 	}
-
-	req := signalWithStartWorkflowRequest{
-		Namespace:    c.namespace,
-		WorkflowID:   workflowID,
-		WorkflowType: wfType,
-		TaskQueue:    opts.TaskQueue,
-		Input:        workflowArgs,
-		CronSchedule: opts.CronSchedule,
-		Memo:         opts.Memo,
-		Identity:     c.identity,
-		Timeouts: timeouts{
-			WorkflowExecutionMs: opts.WorkflowExecutionTimeout.Milliseconds(),
-			WorkflowRunMs:       opts.WorkflowRunTimeout.Milliseconds(),
-			WorkflowTaskMs:      opts.WorkflowTaskTimeout.Milliseconds(),
-		},
-		SignalName:  signalName,
-		SignalInput: signalArg,
-	}
-	if rp := opts.RetryPolicy; rp != nil {
-		req.RetryPolicy = &retryPolicy{
-			InitialIntervalMs:      rp.InitialInterval.Milliseconds(),
-			BackoffCoefficient:     rp.BackoffCoefficient,
-			MaximumIntervalMs:      rp.MaximumInterval.Milliseconds(),
-			MaximumAttempts:        rp.MaximumAttempts,
-			NonRetryableErrorTypes: append([]string(nil), rp.NonRetryableErrorTypes...),
-		}
+	req.SignalName = signalName
+	if req.SignalInput, err = userData(signalArg); err != nil {
+		return nil, err
 	}
 
-	var resp startWorkflowResponse
+	var resp WorkflowResponse
 	if err := c.roundTrip(ctx, opSignalWithStartWorkflow, req, &resp); err != nil {
 		return nil, err
 	}
@@ -478,14 +359,19 @@ func (c *clientImpl) QueryWorkflow(
 	if queryType == "" {
 		return nil, errors.New("hanzo/tasks/client: queryType is required")
 	}
-	req := queryWorkflowRequest{
+	req := &WorkflowRequest{
 		Namespace:  c.namespace,
 		WorkflowID: workflowID,
 		RunID:      runID,
-		QueryType:  queryType,
-		QueryArgs:  args,
+		Name:       queryType,
 	}
-	var resp queryWorkflowResponse
+	if len(args) > 0 {
+		var err error
+		if req.Input, err = userData(args); err != nil {
+			return nil, err
+		}
+	}
+	var resp QueryResponse
 	if err := c.roundTrip(ctx, opQueryWorkflow, req, &resp); err != nil {
 		return nil, err
 	}
@@ -518,6 +404,3 @@ func workflowTypeName(workflow any) (string, error) {
 	}
 	return full, nil
 }
-
-// Compile-time check.
-var _ = json.Marshal
