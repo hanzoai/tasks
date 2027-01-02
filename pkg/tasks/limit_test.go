@@ -111,6 +111,11 @@ func (b *bounds) del(ctx context.Context, _ Principal, _ string) error {
 	return nil
 }
 
+func (b *bounds) write(ctx context.Context, _ Principal, _ []storepkg.Row, _ []string) error {
+	b.see(ctx, "write")
+	return nil
+}
+
 func (b *bounds) list(ctx context.Context, _ Principal, _ string, _ func(string, []byte) error) error {
 	b.see(ctx, "list")
 	return nil
@@ -149,6 +154,7 @@ func TestStoreCallsAreLimited(t *testing.T) {
 	_ = s.put("k", 1)
 	_, _ = s.get("k", new(int))
 	_ = s.del("k")
+	_ = s.write(nil, nil)
 	_ = s.list("k", nil)
 	_ = s.scan("k", "", 1, nil)
 	_ = s.listEveryTenant("k", nil)

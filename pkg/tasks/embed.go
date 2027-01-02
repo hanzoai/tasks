@@ -340,7 +340,7 @@ func Embed(ctx context.Context, cfg EmbedConfig) (*Embedded, error) {
 		return nil, fmt.Errorf("tasks.Embed: recover: %w", err)
 	}
 
-	stop := make(chan struct{})
+	stop := en.quit
 	go en.runScheduler(stop)
 	if !cfg.KeepFinished {
 		go en.runPurge(stop)
@@ -2908,38 +2908,66 @@ func respondWorkflowHandler(en *engine) zap.Handler {
 				}
 			}
 		}
-		unlock := oe.lockRun(t.ns, t.workflowID, t.runID)
-		defer unlock()
-		// A decision handed out again since this one (a signal or an activity's
-		// result asked for a newer, or the engine that held it was declared dead and
-		// its work taken up) supersedes it: the newer one replays a longer history and
-		// says what this would have, so these commands are not applied.
-		if oe.superseded(t.ns, t.workflowID, t.runID, t.epoch) {
-			return objectAck(0, "", 200)
-		}
-		for _, c := range cmds {
-			switch c.Kind {
-			case 0: // complete
-				_, _ = oe.terminalTransition(t.ns, t.workflowID, t.runID, "WORKFLOW_EXECUTION_STATUS_COMPLETED", "workflow.completed", "WORKFLOW_EXECUTION_COMPLETED", map[string]any{"result": string(c.Result)})
-			case 1: // fail
-				_, _ = oe.terminalTransition(t.ns, t.workflowID, t.runID, "WORKFLOW_EXECUTION_STATUS_FAILED", "workflow.failed", "WORKFLOW_EXECUTION_FAILED", map[string]any{"failure": string(c.Failure)})
-			case 2: // scheduleActivity — idempotent per (run, seq)
-				_ = oe.applyScheduleActivity(t.ns, t.workflowID, t.runID, c.Seq, c.ActivityType, c.Input, c.TaskQueue, c.StartToCloseMs, c.HeartbeatMs, c.RetryPolicy)
-			case 3: // canceled — worker ack of a CANCELING handshake
-				_, _ = oe.ackCanceled(t.ns, t.workflowID, t.runID, string(c.Failure), "")
-			case 4: // continueAsNew — close this run, start a successor
-				_ = oe.applyContinueAsNew(t.ns, t.workflowID, t.runID, c.Input, c.WorkflowType, c.TaskQueue)
-			case 5: // startChildWorkflow — detached (ABANDON), idempotent per (run, seq)
-				_ = oe.applyStartChild(t.ns, t.workflowID, t.runID, c.Seq, c.ChildWorkflowID, c.WorkflowType, c.TaskQueue, c.Input, c.SearchAttrs)
-			}
-		}
-		// Applied: nothing is owed unless something asked for a newer decision while
-		// the commands were applied (a child's start does), or the run closed.
-		if claim, held, _ := oe.getTask(t.ns, t.workflowID, t.runID); held && claim.Epoch == t.epoch {
-			_ = oe.store.put(taskKey(t.ns, t.workflowID, t.runID), wfTask{Epoch: t.epoch, Idle: true})
+		if err := oe.decided(t, cmds); err != nil {
+			return objectAck(0, err.Error(), 503)
 		}
 		return objectAck(0, "", 200)
 	}
+}
+
+// decided takes a worker's answer to a workflow task. The decision is applied whole or
+// not at all, and when the store fails it is asked for again once the store answers: the
+// worker replays the history and says the same.
+func (e *engine) decided(t *pendingWorkflowTask, cmds []client.WorkflowCommand) error {
+	unlock := e.lockRun(t.ns, t.workflowID, t.runID)
+	defer unlock()
+	err := e.atomically(func(e *engine) error { return e.applyDecision(t, cmds) })
+	if err != nil {
+		e.repair(t.ns, t.workflowID, t.runID, nil)
+	}
+	return err
+}
+
+// applyDecision applies what a worker decided for a run. It fails only with the store:
+// a command the run's state rules out is passed over. Caller holds the run's lock.
+func (e *engine) applyDecision(t *pendingWorkflowTask, cmds []client.WorkflowCommand) error {
+	// A decision handed out again since this one (a signal or an activity's
+	// result asked for a newer, or the engine that held it was declared dead and
+	// its work taken up) supersedes it: the newer one replays a longer history and
+	// says what this would have, so these commands are not applied.
+	if stale, err := e.superseded(t.ns, t.workflowID, t.runID, t.epoch); err != nil || stale {
+		return err
+	}
+	for _, c := range cmds {
+		var err error
+		switch c.Kind {
+		case 0: // complete
+			_, err = e.terminalTransition(t.ns, t.workflowID, t.runID, "WORKFLOW_EXECUTION_STATUS_COMPLETED", "workflow.completed", "WORKFLOW_EXECUTION_COMPLETED", map[string]any{"result": string(c.Result)})
+		case 1: // fail
+			_, err = e.terminalTransition(t.ns, t.workflowID, t.runID, "WORKFLOW_EXECUTION_STATUS_FAILED", "workflow.failed", "WORKFLOW_EXECUTION_FAILED", map[string]any{"failure": string(c.Failure)})
+		case 2: // scheduleActivity — idempotent per (run, seq)
+			err = e.applyScheduleActivity(t.ns, t.workflowID, t.runID, c.Seq, c.ActivityType, c.Input, c.TaskQueue, c.StartToCloseMs, c.HeartbeatMs, c.RetryPolicy)
+		case 3: // canceled — worker ack of a CANCELING handshake
+			_, err = e.ackCanceled(t.ns, t.workflowID, t.runID, string(c.Failure), "")
+		case 4: // continueAsNew — close this run, start a successor
+			err = e.applyContinueAsNew(t.ns, t.workflowID, t.runID, c.Input, c.WorkflowType, c.TaskQueue)
+		case 5: // startChildWorkflow — detached (ABANDON), idempotent per (run, seq)
+			err = e.applyStartChild(t.ns, t.workflowID, t.runID, c.Seq, c.ChildWorkflowID, c.WorkflowType, c.TaskQueue, c.Input, c.SearchAttrs)
+		}
+		if isFault(err) {
+			return err
+		}
+		if err != nil {
+			e.log.Warn("tasks: a command of a workflow was not applied", "org", e.principal.Org, "workflowId", t.workflowID, "runId", t.runID, "command", c.Kind, "error", err)
+		}
+	}
+	// Applied: nothing is owed unless something asked for a newer decision while
+	// the commands were applied (a child's start does), or the run closed.
+	claim, held, err := e.getTask(t.ns, t.workflowID, t.runID)
+	if err != nil || !held || claim.Epoch != t.epoch {
+		return err
+	}
+	return e.store.put(taskKey(t.ns, t.workflowID, t.runID), wfTask{Epoch: t.epoch, Idle: true})
 }
 
 func respondActivityCompletedHandler(en *engine) zap.Handler {

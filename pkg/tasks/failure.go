@@ -197,6 +197,10 @@ const (
 // line, and no error propagates — observing a failure must never become a
 // second failure, and must never change what the caller does about the first.
 func (e *engine) recordFailure(id failureIdentity, retrying bool, errText string) {
+	if e.step != nil {
+		e.then(func(e *engine) { e.recordFailure(id, retrying, errText) })
+		return
+	}
 	key := failKey(id.Namespace, id.fingerprint())
 	// Serialize the read-modify-write per identity, the same way the claim
 	// path serializes per namespace. Two runs of one broken cron fail
@@ -286,6 +290,10 @@ func (e *engine) recordFailure(id failureIdentity, retrying bool, errText string
 // the throttle opens: without it an operator cannot tell something that was
 // fixed from something whose next throttled line has not come round yet.
 func (e *engine) clearFailure(id failureIdentity) {
+	if e.step != nil {
+		e.then(func(e *engine) { e.clearFailure(id) })
+		return
+	}
 	key := failKey(id.Namespace, id.fingerprint())
 	unlock := e.cl.lock(e.principal.String() + "|fail|" + key)
 	defer unlock()

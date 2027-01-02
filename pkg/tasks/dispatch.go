@@ -551,6 +551,33 @@ func (d *dispatcher) ResolveActivityToken(token []byte) (*pendingActivityTask, b
 	return t, true
 }
 
+// decision is the seq under which holds looks for a run's workflow task.
+const decision = -1
+
+// holds reports whether hand-out number epoch of a run's activity seq, or of its
+// decision, is with a worker or waits here for one.
+func (d *dispatcher) holds(run string, seq int, epoch int64) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if seq == decision {
+		for _, t := range d.wfByToken {
+			if t.runID == run && t.epoch == epoch {
+				return true
+			}
+		}
+		return false
+	}
+	for _, t := range d.actByToken {
+		if t.runID == run && t.seq == seq && t.epoch == epoch {
+			return true
+		}
+	}
+	return false
+}
+
 // ── helpers ─────────────────────────────────────────────────────────
 
 func wfKey(ns, wfID, runID string) string {

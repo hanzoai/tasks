@@ -394,22 +394,26 @@ func (s *Shared) Del(ctx context.Context, p Principal, key string) error {
 		return err
 	}
 	if kind == "act" {
-		return s.runTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
-				kind, p.String(), key); err != nil {
-				return fmt.Errorf("store.Del(%s): %w", key, err)
-			}
-			if ns, actID, runID, ok := ParseActKey(key); ok {
-				if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
-					return fmt.Errorf("store.Del(%s): queue: %w", key, err)
-				}
-			}
-			return nil
-		})
+		return s.runTx(ctx, func(tx *sql.Tx) error { return delTx(ctx, tx, p, key) })
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
 		kind, p.String(), key); err != nil {
 		return fmt.Errorf("store.Del(%s): %w", key, err)
+	}
+	return nil
+}
+
+// delTx removes one row, and the queue row of a standalone activity with it.
+func delTx(ctx context.Context, tx *sql.Tx, p Principal, key string) error {
+	kind, _, _ := strings.Cut(key, "/")
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks_kv WHERE kind = $1 AND principal = $2 AND key = $3`,
+		kind, p.String(), key); err != nil {
+		return fmt.Errorf("store.Del(%s): %w", key, err)
+	}
+	if ns, actID, runID, ok := ParseActKey(key); ok {
+		if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
+			return fmt.Errorf("store.Del(%s): queue: %w", key, err)
+		}
 	}
 	return nil
 }
@@ -701,16 +705,16 @@ type Row struct {
 // the 65535 a statement may bind.
 const putChunk = 200
 
-// PutMany writes rows for p in one transaction, a statement to every putChunk rows. A
-// key already there is replaced. It is how rows are moved in from files, where one
-// round trip a row would be hours.
-func (s *Shared) PutMany(ctx context.Context, p Principal, rows []Row) error {
+// Write puts rows for p and removes the keys in dels, all in one transaction, a
+// statement to every putChunk rows. A key already there is replaced. It is how one
+// change of state lands whole, and how rows are moved in from files.
+func (s *Shared) Write(ctx context.Context, p Principal, rows []Row, dels []string) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store.PutMany: %w", err)
+		return fmt.Errorf("store.Write: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UnixNano()
@@ -734,24 +738,29 @@ func (s *Shared) PutMany(ctx context.Context, p Principal, rows []Row) error {
 		}
 		b.WriteString(` ON CONFLICT (kind, principal, key) DO UPDATE SET value = excluded.value, upd = excluded.upd`)
 		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
-			return fmt.Errorf("store.PutMany: %w", err)
+			return fmt.Errorf("store.Write: %w", err)
 		}
 		for _, r := range chunk {
 			if strings.HasPrefix(r.Key, "act/") {
 				if ns, actID, runID, ok := ParseActKey(r.Key); ok {
 					if entry, active := ParseActivityQueueEntry(p, r.Key, r.Value); active {
 						if err := upsertQueueRowTx(ctx, tx, entry); err != nil {
-							return fmt.Errorf("store.PutMany: queue: %w", err)
+							return fmt.Errorf("store.Write: queue: %w", err)
 						}
 					} else {
 						if err := deleteQueueRowTx(ctx, tx, p, ns, actID, runID); err != nil {
-							return fmt.Errorf("store.PutMany: queue: %w", err)
+							return fmt.Errorf("store.Write: queue: %w", err)
 						}
 					}
 				}
 			}
 		}
 		rows = rows[n:]
+	}
+	for _, key := range dels {
+		if err := delTx(ctx, tx, p, key); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

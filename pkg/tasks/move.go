@@ -165,7 +165,7 @@ func MoveFiles(ctx context.Context, db *sql.DB, dir string, master []byte) (*Mov
 				if len(page) == 0 {
 					break
 				}
-				if err := sh.PutMany(ctx, p, page); err != nil {
+				if err := sh.Write(ctx, p, page, nil); err != nil {
 					return nil, fmt.Errorf("tasks.MoveFiles: write %s/%s: %w", p, shard.Namespace(), err)
 				}
 				for _, r := range page {

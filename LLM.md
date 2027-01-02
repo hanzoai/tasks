@@ -15,6 +15,19 @@ Durable workflow execution engine for AI agent orchestration.
 - `v1.51.2` added `Embedded.CancelActivityForOrg`; `v1.51.3` added `Embedded.ActivitiesPageForOrg` — the org-scoped cancel + paginated read cloud's fleet queue surface (hanzoai/cloud `clients/visor`) depends on.
 - `v1.52.3` added `View.FailureStreaks(ns)` + the `FailureStreak` type — the durable "what is broken right now" read a host polls instead of hand-decoding SQLite.
 
+## Steps, limits, repair (`step.go`)
+
+- **A change of a run is one step** (`atomically`): its rows are collected and written in
+  one transaction; work goes to workers and events go out only after that. Inside a step
+  use `then`/`handOut` for anything that is not a row.
+- **No wait is without a limit**: `opLimit` and `scanLimit` on the store, `pushLimit` on a
+  worker. A worker that does not read is passed over until it does; no lock is held while
+  sending to it.
+- **A fault is settled, not dropped**: an error of the store (`isFault`) leaves open
+  whether the step landed. `repair` makes it again once the store answers and hands out
+  what this engine owes. Every step must therefore be harmless when made twice.
+- **Health** (`Embedded.Health`): the scheduler is past its due time by more than a minute.
+
 ## Recovery and retention (v1.53.6)
 
 - **Recover reads only open runs.** `wfopen/<ns>/<workflowId>/<runId>` is put

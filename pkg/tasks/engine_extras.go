@@ -32,7 +32,11 @@ func (e *engine) TriggerSchedule(ns, id, requestID string) (*WorkflowExecution, 
 			WorkflowId string `json:"workflowId"`
 			RunId      string `json:"runId"`
 		}
-		if ok, _ := e.store.get(fmt.Sprintf("sctrig/%s/%s/%s", ns, id, requestID), &prev); ok && prev.RunId != "" {
+		ok, err := e.store.get(fmt.Sprintf("sctrig/%s/%s/%s", ns, id, requestID), &prev)
+		if err != nil {
+			return nil, err
+		}
+		if ok && prev.RunId != "" {
 			if isActivity {
 				if a, ok2, _ := e.DescribeActivity(ns, prev.WorkflowId, prev.RunId); ok2 {
 					return standaloneActivityExecution(a), nil
@@ -75,7 +79,11 @@ func (e *engine) TriggerSchedule(ns, id, requestID string) (*WorkflowExecution, 
 		// Same schedule stamp the sweeper applies — a manual trigger produces a
 		// run of the same schedule and must be traceable to it identically.
 		var startErr error
-		wf, startErr = e.startWorkflowFull(s.Namespace, "", "", s.Action.WorkflowType, s.Action.TaskQueue, s.Action.Input, "",
+		var wfID string
+		if requestID != "" {
+			wfID = scheduledWorkflowID(e.principal, *s, "trigger:"+requestID)
+		}
+		wf, startErr = e.startWorkflowFull(s.Namespace, wfID, "", s.Action.WorkflowType, s.Action.TaskQueue, s.Action.Input, requestID,
 			map[string]any{searchAttrScheduleID: s.ScheduleId}, nil, "")
 		if startErr != nil {
 			return nil, startErr

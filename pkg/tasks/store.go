@@ -35,6 +35,7 @@ type backend interface {
 	put(ctx context.Context, p Principal, key string, value []byte) error
 	get(ctx context.Context, p Principal, key string) ([]byte, bool, error)
 	del(ctx context.Context, p Principal, key string) error
+	write(ctx context.Context, p Principal, puts []storepkg.Row, dels []string) error
 	list(ctx context.Context, p Principal, prefix string, fn func(key string, body []byte) error) error
 	scan(ctx context.Context, p Principal, prefix, after string, limit int, fn func(key string, body []byte) error) error
 	every(ctx context.Context, prefix string, fn func(p Principal, key string, body []byte) error) error
@@ -129,7 +130,7 @@ func (s *store) close() error {
 const (
 	// opLimit bounds one operation. It is shorter than the term of a lock
 	// (timing.lock), so a holder whose write is lost lets go before a peer takes over.
-	opLimit = 15 * time.Second
+	opLimit = 10 * time.Second
 	// scanLimit bounds a walk over many rows.
 	scanLimit = 2 * time.Minute
 )
@@ -146,7 +147,7 @@ func (s *store) put(key string, v any) error {
 	}
 	ctx, cancel := limited(opLimit)
 	defer cancel()
-	return s.be.put(ctx, s.principal, key, body)
+	return faulted(s.be.put(ctx, s.principal, key, body))
 }
 
 // get loads JSON at key into v. Returns false if missing.
@@ -155,7 +156,7 @@ func (s *store) get(key string, v any) (bool, error) {
 	defer cancel()
 	body, ok, err := s.be.get(ctx, s.principal, key)
 	if err != nil || !ok {
-		return false, err
+		return false, faulted(err)
 	}
 	if err := json.Unmarshal(body, v); err != nil {
 		return false, fmt.Errorf("store.get: unmarshal: %w", err)
@@ -167,7 +168,14 @@ func (s *store) get(key string, v any) (bool, error) {
 func (s *store) del(key string) error {
 	ctx, cancel := limited(opLimit)
 	defer cancel()
-	return s.be.del(ctx, s.principal, key)
+	return faulted(s.be.del(ctx, s.principal, key))
+}
+
+// write puts and removes rows as one: all of them or none.
+func (s *store) write(puts []storepkg.Row, dels []string) error {
+	ctx, cancel := limited(opLimit)
+	defer cancel()
+	return faulted(s.be.write(ctx, s.principal, puts, dels))
 }
 
 // list iterates entries with the given prefix in lexicographic order.
@@ -176,7 +184,7 @@ func (s *store) del(key string) error {
 func (s *store) list(prefix string, fn func(key string, body []byte) error) error {
 	ctx, cancel := limited(scanLimit)
 	defer cancel()
-	return s.be.list(ctx, s.principal, prefix, fn)
+	return faulted(s.be.list(ctx, s.principal, prefix, fn))
 }
 
 // scan walks one page of a single namespace's entries under prefix: at most
@@ -261,6 +269,21 @@ func (f files) del(ctx context.Context, p Principal, key string) error {
 		return err
 	}
 	return sh.Del(ctx, key)
+}
+
+// write is one process's: what it has written when it dies, Recover reads.
+func (f files) write(ctx context.Context, p Principal, puts []storepkg.Row, dels []string) error {
+	for _, r := range puts {
+		if err := f.put(ctx, p, r.Key, r.Value); err != nil {
+			return err
+		}
+	}
+	for _, key := range dels {
+		if err := f.del(ctx, p, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f files) list(ctx context.Context, p Principal, prefix string, fn func(key string, body []byte) error) error {
@@ -452,6 +475,10 @@ func (d shared) get(ctx context.Context, p Principal, key string) ([]byte, bool,
 
 func (d shared) del(ctx context.Context, p Principal, key string) error {
 	return d.sh.Del(ctx, p, key)
+}
+
+func (d shared) write(ctx context.Context, p Principal, puts []storepkg.Row, dels []string) error {
+	return d.sh.Write(ctx, p, puts, dels)
 }
 
 func (d shared) list(ctx context.Context, p Principal, prefix string, fn func(key string, body []byte) error) error {

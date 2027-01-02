@@ -74,8 +74,8 @@ func (e *engine) applyStartChild(ns, parentWf, parentRun string, seq int, childW
 	if childType == "" {
 		return fmt.Errorf("startChild: child workflow type required")
 	}
-	if e.childStartRecorded(ns, parentWf, parentRun, seq) {
-		return nil // exactly-once: already started on a prior episode
+	if done, err := e.childStartRecorded(ns, parentWf, parentRun, seq); err != nil || done {
+		return err // exactly-once: already started on a prior episode
 	}
 	var args any
 	if len(input) > 0 {
@@ -106,20 +106,20 @@ func (e *engine) applyStartChild(ns, parentWf, parentRun string, seq int, childW
 
 // childStartRecorded reports whether the parent history already carries a
 // CHILD_WORKFLOW_EXECUTION_STARTED for this seq (the exactly-once anchor).
-func (e *engine) childStartRecorded(ns, parentWf, parentRun string, seq int) bool {
+func (e *engine) childStartRecorded(ns, parentWf, parentRun string, seq int) (bool, error) {
 	events, err := listInto[HistoryEvent](e.store, fmt.Sprintf("wfh/%s/%s/%s/", ns, parentWf, parentRun))
 	if err != nil {
-		return false
+		return false, err
 	}
 	for i := range events {
 		if events[i].EventType != evtChildStarted {
 			continue
 		}
 		if s, ok := events[i].Attributes["seq"]; ok && int(toFloat(s)) == seq {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // toFloat coerces a JSON-decoded numeric attribute (float64) to float64.

@@ -85,6 +85,11 @@ type engine struct {
 	// Namespaces are never hard-deleted (DeprecateNamespace is soft-delete),
 	// so existence is monotonic and safe across replicas.
 	knownNS *sync.Map
+	// step is the change of state this engine is making (atomically), nil outside one,
+	// and base the engine it is made on.
+	step *step
+	base *engine
+	quit chan struct{} // closed when the engine stops
 }
 
 func newEngine(s *store) *engine {
@@ -104,6 +109,7 @@ func newEngine(s *store) *engine {
 		fair:       newFairTenantTracker(),
 		listenOnce: new(sync.Once),
 		knownNS:    new(sync.Map),
+		quit:       make(chan struct{}),
 	}
 	en.due.Store(time.Now().UnixNano())
 	return en
@@ -154,14 +160,22 @@ func (e *engine) As(p Principal) *engine {
 	if p == e.principal {
 		return e
 	}
-	return &engine{store: e.store.as(p), broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, due: e.due, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce, knownNS: e.knownNS}
+	if e.step != nil {
+		return e.base.As(p) // a step is one tenant's
+	}
+	return e.view(e.store.as(p), p)
+}
+
+// view is this engine over another store.
+func (e *engine) view(s *store, p Principal) *engine {
+	return &engine{store: s, broker: e.broker, disp: e.disp, workers: e.workers, cl: e.cl, later: e.later, sweep: e.sweep, principal: p, log: e.log, fails: e.fails, schedWake: e.schedWake, due: e.due, actNotify: e.actNotify, fair: e.fair, listenOnce: e.listenOnce, knownNS: e.knownNS, quit: e.quit}
 }
 
 // emit publishes an event tagged with the engine's org so per-org SSE
 // filtering can trust OrgID. Use everywhere instead of e.broker.publish.
 func (e *engine) emit(ev Event) {
 	ev.OrgID = e.principal.Org
-	e.broker.publish(ev)
+	e.then(func(e *engine) { e.broker.publish(ev) })
 }
 
 // ── ids ─────────────────────────────────────────────────────────────
@@ -303,8 +317,16 @@ func (e *engine) startWorkflowOnce(ns, workflowId, runId string, typ TypeRef, ta
 		// start the same (workflowId, requestID) at once get one run, not two.
 		unlock := e.cl.lock(e.principal.String() + "|start|" + ns + "|" + workflowId + "|" + requestID)
 		defer unlock()
-		if existingRun, ok, _ := e.lookupIdempotency(ns, workflowId, requestID); ok {
-			if wf, ok2, _ := e.DescribeWorkflow(ns, workflowId, existingRun); ok2 {
+		existingRun, ok, err := e.lookupIdempotency(ns, workflowId, requestID)
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			wf, ok, err := e.DescribeWorkflow(ns, workflowId, existingRun)
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
 				return wf, false, nil
 			}
 		}
@@ -339,38 +361,46 @@ func (e *engine) startWorkflowOnce(ns, workflowId, runId string, typ TypeRef, ta
 		SearchAttrs: searchAttrs,
 		Memo:        memo,
 	}
-	if err := e.openRun(ns, wf.Execution); err != nil {
-		return nil, false, err
-	}
-	if err := e.store.put(runKey(ns, workflowId, runId), wf); err != nil {
-		return nil, false, err
-	}
-	if requestID != "" {
-		_ = e.store.put(fmt.Sprintf("idem/%s/%s/%s", ns, workflowId, requestID), runId)
-	}
-	if _, err := e.appendHistory(ns, workflowId, runId, "WORKFLOW_EXECUTION_STARTED", map[string]any{
-		"workflowType": typ.Name,
-		"taskQueue":    taskQueue,
-		"input":        input,
-	}); err != nil {
-		return nil, false, err
-	}
-	// Reload to surface bumped HistoryLen.
-	if reloaded, ok, _ := e.DescribeWorkflow(ns, workflowId, runId); ok {
-		wf = *reloaded
-	}
-	// Deliver the first workflow task carrying the run's full history
-	// (WORKFLOW_EXECUTION_STARTED); the worker replays it from event 0.
-	if err := e.scheduleWorkflowTask(ns, workflowId, runId); err != nil {
-		return nil, false, err
-	}
-	e.emit(Event{
-		Kind:       "workflow.started",
-		Namespace:  ns,
-		WorkflowID: workflowId,
-		RunID:      runId,
-		Data:       wf,
+	err := e.atomically(func(e *engine) error {
+		if err := e.openRun(ns, wf.Execution); err != nil {
+			return err
+		}
+		if err := e.store.put(runKey(ns, workflowId, runId), wf); err != nil {
+			return err
+		}
+		if requestID != "" {
+			if err := e.store.put(fmt.Sprintf("idem/%s/%s/%s", ns, workflowId, requestID), runId); err != nil {
+				return err
+			}
+		}
+		if _, err := e.appendHistory(ns, workflowId, runId, "WORKFLOW_EXECUTION_STARTED", map[string]any{
+			"workflowType": typ.Name,
+			"taskQueue":    taskQueue,
+			"input":        input,
+		}); err != nil {
+			return err
+		}
+		// Reload to surface bumped HistoryLen.
+		if reloaded, ok, _ := e.DescribeWorkflow(ns, workflowId, runId); ok {
+			wf = *reloaded
+		}
+		// Deliver the first workflow task carrying the run's full history
+		// (WORKFLOW_EXECUTION_STARTED); the worker replays it from event 0.
+		if err := e.scheduleWorkflowTask(ns, workflowId, runId); err != nil {
+			return err
+		}
+		e.emit(Event{
+			Kind:       "workflow.started",
+			Namespace:  ns,
+			WorkflowID: workflowId,
+			RunID:      runId,
+			Data:       wf,
+		})
+		return nil
 	})
+	if err != nil {
+		return nil, false, err
+	}
 	return &wf, true, nil
 }
 
@@ -387,7 +417,10 @@ func (e *engine) resolveWorkflowIdConflict(ns, workflowId, policy string) (*Work
 	if policy == "" {
 		return nil, false, nil
 	}
-	existing, ok, _ := e.DescribeWorkflow(ns, workflowId, "")
+	existing, ok, err := e.DescribeWorkflow(ns, workflowId, "")
+	if err != nil {
+		return nil, false, err
+	}
 	if !ok || isTerminal(existing.Status) {
 		return nil, false, nil
 	}
@@ -475,11 +508,11 @@ func (e *engine) ListWorkflows(ns string) ([]WorkflowExecution, error) {
 
 func (e *engine) terminalTransition(ns, workflowId, runId, status, evKind, eventType string, attrs map[string]any) (*WorkflowExecution, error) {
 	wf, ok, err := e.DescribeWorkflow(ns, workflowId, runId)
-	if !ok {
-		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowId, runId)
-	}
 	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowId, runId)
 	}
 	if isTerminal(wf.Status) {
 		return wf, nil
@@ -563,16 +596,24 @@ func (e *engine) lockedRun(ns, workflowId, runId string) (string, func()) {
 // RespondWorkflowTaskCompleted. If no worker is subscribed, the cancel
 // is auto-acked synchronously to CANCELED so the API converges in
 // the absence of a cooperating worker.
-func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identity string) (*WorkflowExecution, error) {
+func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identity string) (wf *WorkflowExecution, err error) {
 	ns = normalizeNamespace(ns)
 	runId, unlock := e.lockedRun(ns, workflowId, runId)
 	defer unlock()
+	err = e.atomically(func(e *engine) error {
+		wf, err = e.cancelWorkflow(ns, workflowId, runId, reason, identity)
+		return err
+	})
+	return wf, err
+}
+
+func (e *engine) cancelWorkflow(ns, workflowId, runId, reason, identity string) (*WorkflowExecution, error) {
 	wf, ok, err := e.DescribeWorkflow(ns, workflowId, runId)
-	if !ok {
-		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowId, runId)
-	}
 	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowId, runId)
 	}
 	if isTerminal(wf.Status) {
 		return wf, nil
@@ -580,9 +621,7 @@ func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identit
 	if wf.Status == "WORKFLOW_EXECUTION_STATUS_CANCELING" {
 		// Re-cancel while CANCELING: push again to subscribers but do
 		// not append a second CANCEL_REQUESTED.
-		if e.disp != nil {
-			e.disp.PushCancelRequest(ns, wf.TaskQueue, wf.Execution.WorkflowId, wf.Execution.RunId, reason, identity)
-		}
+		e.pushCancel(ns, wf, reason, identity)
 		return wf, nil
 	}
 	if _, err := e.appendHistory(ns, workflowId, runId, "WORKFLOW_EXECUTION_CANCEL_REQUESTED", map[string]any{
@@ -609,8 +648,8 @@ func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identit
 	if err := e.store.put(cancelKey(ns, wf.Execution.WorkflowId, wf.Execution.RunId), cancelMark{Execution: wf.Execution, At: nowRFC3339()}); err != nil {
 		return nil, err
 	}
-	e.wakeScheduler()
-	e.disp.PushCancelRequest(ns, wf.TaskQueue, wf.Execution.WorkflowId, wf.Execution.RunId, reason, identity)
+	e.then(func(e *engine) { e.wakeScheduler() })
+	e.pushCancel(ns, wf, reason, identity)
 	e.emit(Event{
 		Kind:       "workflow.cancel_requested",
 		Namespace:  ns,
@@ -621,14 +660,27 @@ func (e *engine) CancelWorkflowWithReason(ns, workflowId, runId, reason, identit
 	return wf, nil
 }
 
+// pushCancel asks the workers of wf's queue to cancel it.
+func (e *engine) pushCancel(ns string, wf *WorkflowExecution, reason, identity string) {
+	e.then(func(e *engine) {
+		if e.disp != nil {
+			e.disp.PushCancelRequest(ns, wf.TaskQueue, wf.Execution.WorkflowId, wf.Execution.RunId, reason, identity)
+		}
+	})
+}
+
 // AckCanceled finalizes a CANCELING workflow → CANCELED. Idempotent
 // against terminal states; called from the cancel sweeper. The respond-workflow-task
 // ack path holds the run's lock already and calls ackCanceled.
-func (e *engine) AckCanceled(ns, workflowID, runID, reason, identity string) (*WorkflowExecution, error) {
+func (e *engine) AckCanceled(ns, workflowID, runID, reason, identity string) (wf *WorkflowExecution, err error) {
 	ns = normalizeNamespace(ns)
 	runID, unlock := e.lockedRun(ns, workflowID, runID)
 	defer unlock()
-	return e.ackCanceled(ns, workflowID, runID, reason, identity)
+	err = e.atomically(func(e *engine) error {
+		wf, err = e.ackCanceled(ns, workflowID, runID, reason, identity)
+		return err
+	})
+	return wf, err
 }
 
 // ackCanceled is AckCanceled for a caller that holds the run's lock.
@@ -691,14 +743,18 @@ func (e *engine) TerminateWorkflow(ns, workflowId, runId string) (*WorkflowExecu
 	return e.TerminateWorkflowWithReason(ns, workflowId, runId, "", "")
 }
 
-func (e *engine) TerminateWorkflowWithReason(ns, workflowId, runId, reason, identity string) (*WorkflowExecution, error) {
+func (e *engine) TerminateWorkflowWithReason(ns, workflowId, runId, reason, identity string) (wf *WorkflowExecution, err error) {
 	ns = normalizeNamespace(ns)
 	runId, unlock := e.lockedRun(ns, workflowId, runId)
 	defer unlock()
-	return e.terminalTransition(ns, workflowId, runId, "WORKFLOW_EXECUTION_STATUS_TERMINATED", "workflow.terminated", "WORKFLOW_EXECUTION_TERMINATED", map[string]any{
-		"reason":   reason,
-		"identity": identity,
+	err = e.atomically(func(e *engine) error {
+		wf, err = e.terminalTransition(ns, workflowId, runId, "WORKFLOW_EXECUTION_STATUS_TERMINATED", "workflow.terminated", "WORKFLOW_EXECUTION_TERMINATED", map[string]any{
+			"reason":   reason,
+			"identity": identity,
+		})
+		return err
 	})
+	return wf, err
 }
 
 func (e *engine) SignalWorkflow(ns, workflowId, runId, name string, payload any) error {
@@ -708,7 +764,10 @@ func (e *engine) SignalWorkflow(ns, workflowId, runId, name string, payload any)
 func (e *engine) signalWorkflow(ns, workflowId, runId, name string, payload any, identity string) error {
 	ns = normalizeNamespace(ns)
 	wf, ok, err := e.DescribeWorkflow(ns, workflowId, runId)
-	if !ok || err != nil {
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return fmt.Errorf("workflow not found")
 	}
 	if isTerminal(wf.Status) {
@@ -725,22 +784,24 @@ func (e *engine) signalWorkflow(ns, workflowId, runId, name string, payload any,
 	// queue) would never wake until some other event advanced the run.
 	unlock := e.lockRun(ns, wfID, run)
 	defer unlock()
-	if _, err := e.appendHistory(ns, wfID, run, "WORKFLOW_EXECUTION_SIGNALED", map[string]any{
-		"signalName": name,
-		"input":      payload,
-		"identity":   identity,
-	}); err != nil {
-		return err
-	}
-	wf, _, _ = e.DescribeWorkflow(ns, wfID, run)
-	e.emit(Event{
-		Kind:       "workflow.signaled",
-		Namespace:  ns,
-		WorkflowID: wfID,
-		RunID:      run,
-		Data:       map[string]any{"signal": name, "input": payload, "history_length": wf.HistoryLen},
+	return e.atomically(func(e *engine) error {
+		if _, err := e.appendHistory(ns, wfID, run, "WORKFLOW_EXECUTION_SIGNALED", map[string]any{
+			"signalName": name,
+			"input":      payload,
+			"identity":   identity,
+		}); err != nil {
+			return err
+		}
+		wf, _, _ = e.DescribeWorkflow(ns, wfID, run)
+		e.emit(Event{
+			Kind:       "workflow.signaled",
+			Namespace:  ns,
+			WorkflowID: wfID,
+			RunID:      run,
+			Data:       map[string]any{"signal": name, "input": payload, "history_length": wf.HistoryLen},
+		})
+		return e.scheduleWorkflowTask(ns, wfID, run)
 	})
-	return e.scheduleWorkflowTask(ns, wfID, run)
 }
 
 // SignalWithStartWorkflow signals an existing running workflow under
@@ -781,11 +842,11 @@ func (e *engine) signalWithStartFull(ns, workflowId, runId string, typ TypeRef, 
 // runID). Returns the appended event.
 func (e *engine) appendHistory(ns, workflowID, runID, eventType string, attrs map[string]any) (*HistoryEvent, error) {
 	wf, ok, err := e.DescribeWorkflow(ns, workflowID, runID)
-	if !ok {
-		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowID, runID)
-	}
 	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("workflow %s/%s/%s not found", ns, workflowID, runID)
 	}
 	wf.HistoryLen++
 	ev := &HistoryEvent{
@@ -2111,6 +2172,7 @@ func (e *engine) sweepSchedulesNext() (time.Time, error) {
 	// paused window) must not storm its whole backlog on recovery — cron
 	// semantics are "run on schedule", not "replay history". Sub-5s specs
 	// quantize to the sweep cadence.
+	var broken error // the store failed a fire: the sweep did not do its work
 	for _, d := range dues {
 		s := d.s
 		oe := e.As(d.principal)
@@ -2179,6 +2241,9 @@ func (e *engine) sweepSchedulesNext() (time.Time, error) {
 		if startErr != nil {
 			// Per-schedule isolation: a broken action skips this entry and
 			// the sweep continues; it is re-attempted soon.
+			if isFault(startErr) {
+				broken = startErr
+			}
 			consider(now.Add(5 * time.Second))
 			continue
 		}
@@ -2196,11 +2261,13 @@ func (e *engine) sweepSchedulesNext() (time.Time, error) {
 				nextAfter = n2
 			}
 		}); err != nil {
-			return earliest, err
+			broken = err
+			consider(now.Add(5 * time.Second))
+			continue
 		}
 		consider(nextAfter)
 	}
-	return earliest, nil
+	return earliest, broken
 }
 
 // scheduledWorkflowID names the run a schedule's tick starts: the workflow type, as

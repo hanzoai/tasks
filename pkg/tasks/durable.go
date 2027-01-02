@@ -198,9 +198,9 @@ func (e *engine) getTask(ns, wf, run string) (wfTask, bool, error) {
 
 // superseded reports whether the run's decision has been handed out again since
 // the one numbered epoch, which makes that one's answer stale.
-func (e *engine) superseded(ns, wf, run string, epoch int64) bool {
-	claim, held, _ := e.getTask(ns, wf, run)
-	return held && epoch < claim.Epoch
+func (e *engine) superseded(ns, wf, run string, epoch int64) (bool, error) {
+	claim, held, err := e.getTask(ns, wf, run)
+	return held && epoch < claim.Epoch, err
 }
 
 // scheduleWorkflowTask claims the run's next decision for this engine and enqueues
@@ -231,9 +231,9 @@ func (e *engine) scheduleWorkflowTask(ns, wf, run string) error {
 	if err != nil {
 		return err
 	}
-	if e.disp != nil {
-		e.disp.EnqueueWorkflowTask(e.principal, ns, wfe.TaskQueue, wf, run, wfe.Type.Name, claim.Epoch, hist)
-	}
+	e.handOut(ns, wf, run, func(d *dispatcher) {
+		d.EnqueueWorkflowTask(e.principal, ns, wfe.TaskQueue, wf, run, wfe.Type.Name, claim.Epoch, hist)
+	})
 	return nil
 }
 
@@ -306,9 +306,10 @@ func (e *engine) dispatchActivityAttempt(ns, wf, run string, rec *workflowActivi
 			return err
 		}
 	}
-	if e.disp != nil {
-		e.disp.DispatchActivity(e.principal, ns, rec.TaskQueue, wf, run, rec.Seq, rec.Epoch, rec.ActivityID, rec.ActivityType, rec.Input, rec.StartToCloseMs, rec.HeartbeatMs)
-	}
+	out := *rec
+	e.handOut(ns, wf, run, func(d *dispatcher) {
+		d.DispatchActivity(e.principal, ns, out.TaskQueue, wf, run, out.Seq, out.Epoch, out.ActivityID, out.ActivityType, out.Input, out.StartToCloseMs, out.HeartbeatMs)
+	})
 	return nil
 }
 
@@ -322,10 +323,25 @@ func (e *engine) dispatchActivityAttempt(ns, wf, run string, rec *workflowActivi
 // Idempotent against an already-terminal record (a duplicate Respond is
 // ignored), and against an answer from an earlier hand-out of the task than the
 // one that stands (epoch; 0 is a caller that holds no token). Acquires the run lock.
+//
+// The worker answers once, so an answer that could not be written is kept and written
+// when the store is back.
 func (e *engine) completeWorkflowActivity(ns, wf, run string, seq int, epoch int64, result, failure []byte) error {
-	unlock := e.lockRun(ns, wf, run)
-	defer unlock()
+	apply := func() error {
+		unlock := e.lockRun(ns, wf, run)
+		defer unlock()
+		_, err := e.attempt(func(e *engine) error { return e.applyActivity(ns, wf, run, seq, epoch, result, failure) })
+		return err
+	}
+	err := apply()
+	if isFault(err) {
+		e.repair(ns, wf, run, apply)
+	}
+	return err
+}
 
+// applyActivity is completeWorkflowActivity for a caller that holds the run's lock.
+func (e *engine) applyActivity(ns, wf, run string, seq int, epoch int64, result, failure []byte) error {
 	rec, ok, err := e.getWorkflowActivity(ns, wf, run, seq)
 	if err != nil {
 		return err
@@ -336,18 +352,22 @@ func (e *engine) completeWorkflowActivity(ns, wf, run string, seq int, epoch int
 	if rec.isTerminal() {
 		return nil // duplicate / already resolved
 	}
-	if epoch != 0 && epoch != rec.Epoch {
+	if epoch != 0 && (epoch != rec.Epoch || rec.Status == wfActScheduled) {
 		// Answered by a worker whose engine no longer holds this task: it was
 		// declared dead and the task handed to another (or handed out again after a
 		// retry), and the hand-out that stands will answer for itself. Counting this
 		// failure as an attempt would run the activity once more than its policy.
+		// A record that waits for its next attempt has counted this answer already.
 		return nil
 	}
 	// One read serves two jobs: the terminal guard below, and the failure
 	// identity — the report has to name the SHAPE of the work (workflow type,
 	// task queue, originating schedule), because a runId names nothing an
 	// operator can act on and is freshly minted on every cron fire anyway.
-	wfe, wfOK, _ := e.DescribeWorkflow(ns, wf, run)
+	wfe, wfOK, err := e.DescribeWorkflow(ns, wf, run)
+	if err != nil {
+		return err
+	}
 	// Never advance a workflow that already reached a terminal state.
 	if wfOK && isTerminal(wfe.Status) {
 		return nil
@@ -397,7 +417,7 @@ func (e *engine) completeWorkflowActivity(ns, wf, run string, seq int, epoch int
 			return err
 		}
 		e.emit(Event{Kind: "activity.retrying", Namespace: ns, WorkflowID: wf, RunID: run, Data: map[string]any{"seq": seq, "attempt": rec.Attempt, "delayMs": delay.Milliseconds()}})
-		e.scheduleActivityRetry(ns, wf, run, seq, delay)
+		e.then(func(e *engine) { e.scheduleActivityRetry(ns, wf, run, seq, delay) })
 		return nil
 	}
 
@@ -433,11 +453,16 @@ func (e *engine) scheduleActivityRetry(ns, wf, run string, seq int, delay time.D
 	time.AfterFunc(delay, func() {
 		unlock := e.lockRun(ns, wf, run)
 		defer unlock()
-		rec, ok, _ := e.getWorkflowActivity(ns, wf, run, seq)
-		if !ok || rec.isTerminal() || rec.Status != wfActScheduled || rec.Owner != e.cl.self() {
-			return
+		err := e.atomically(func(e *engine) error {
+			rec, ok, err := e.getWorkflowActivity(ns, wf, run, seq)
+			if err != nil || !ok || rec.isTerminal() || rec.Status != wfActScheduled || rec.Owner != e.cl.self() {
+				return err
+			}
+			return e.dispatchActivityAttempt(ns, wf, run, rec, true)
+		})
+		if isFault(err) {
+			e.repair(ns, wf, run, nil)
 		}
-		_ = e.dispatchActivityAttempt(ns, wf, run, rec, true)
 	})
 }
 
@@ -660,6 +685,15 @@ func (e *engine) recoverRun(ns, wf, run string, alive func(owner string) bool) (
 
 	unlock := e.lockRun(ns, wf, run)
 	defer unlock()
+	err = e.atomically(func(e *engine) error {
+		later, err = e.takeUp(ns, wf, run, alive)
+		return err
+	})
+	return later, err
+}
+
+// takeUp is recoverRun for a caller that holds the run's lock.
+func (e *engine) takeUp(ns, wf, run string, alive func(owner string) bool) (later bool, err error) {
 	row, ok, err := e.DescribeWorkflow(ns, wf, run)
 	if err != nil {
 		return false, err
@@ -674,7 +708,7 @@ func (e *engine) recoverRun(ns, wf, run string, alive func(owner string) bool) (
 		return false, err
 	}
 	for k := range acts {
-		if acts[k].isTerminal() || alive(acts[k].Owner) {
+		if acts[k].isTerminal() || alive(acts[k].Owner) || e.disp.holds(run, acts[k].Seq, acts[k].Epoch) {
 			continue
 		}
 		if !e.serves(ns, acts[k].TaskQueue, kindActivity) {
@@ -690,7 +724,7 @@ func (e *engine) recoverRun(ns, wf, run string, alive func(owner string) bool) (
 	if err != nil {
 		return false, err
 	}
-	if claimed && (task.Idle || alive(task.Owner)) {
+	if claimed && (task.Idle || alive(task.Owner) || e.disp.holds(run, decision, task.Epoch)) {
 		return later, nil
 	}
 	if !e.serves(ns, row.TaskQueue, kindWorkflow) {

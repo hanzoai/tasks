@@ -128,7 +128,16 @@ func (r *replica) shared() bool { return true }
 // the replica leaves.
 func (r *replica) beat(tend func(lapsed []string)) {
 	r.beating.Store(true)
-	defer close(r.done)
+	// Taking up work is a walk over the store that may outlast a term, so it is not the
+	// beat that does it: the membership is renewed meanwhile.
+	work := make(chan []string, 1)
+	go func() {
+		defer close(r.done)
+		for lapsed := range work {
+			tend(lapsed)
+		}
+	}()
+	defer close(work)
 	tick := time.NewTicker(r.t.beat)
 	defer tick.Stop()
 	n := 0
@@ -138,20 +147,25 @@ func (r *replica) beat(tend func(lapsed []string)) {
 			return
 		case <-tick.C:
 		}
-		if _, err := r.sh.Claim(r.ctx, memberPrefix+r.id, r.id, r.t.member); err != nil && r.ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+		if _, err := r.sh.Claim(ctx, memberPrefix+r.id, r.id, r.t.member); err != nil && r.ctx.Err() == nil {
 			r.log.Warn("tasks: membership not renewed; peers adopt this engine's work when its term ends", "member", r.id, "error", err)
 		}
-		lapsed, err := r.sh.Lapsed(r.ctx, memberPrefix)
+		lapsed, err := r.sh.Lapsed(ctx, memberPrefix)
 		if err != nil {
 			if r.ctx.Err() == nil {
 				r.log.Warn("tasks: lapsed members cannot be read", "member", r.id, "error", err)
 			}
 			lapsed = nil
 		}
-		tend(lapsed)
-		if n++; n%24 == 0 { // every two minutes: the locks of holders that died
-			_ = r.sh.Forget(r.ctx, lockPrefix, time.Hour)
+		select {
+		case work <- lapsed:
+		default: // the last walk is not done; the next beat asks again
 		}
+		if n++; n%24 == 0 { // every two minutes: the locks of holders that died
+			_ = r.sh.Forget(ctx, lockPrefix, time.Hour)
+		}
+		cancel()
 	}
 }
 
@@ -193,7 +207,9 @@ func (r *replica) retire(names []string) {
 }
 
 func (r *replica) live() (map[string]bool, error) {
-	names, err := r.sh.Held(r.ctx, memberPrefix)
+	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	defer cancel()
+	names, err := r.sh.Held(ctx, memberPrefix)
 	if err != nil {
 		return nil, err
 	}

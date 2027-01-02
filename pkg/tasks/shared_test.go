@@ -384,6 +384,15 @@ func TestShared_DecisionsAreFencedByEpoch(t *testing.T) {
 	})
 }
 
+func stale(t *testing.T, en *engine, run string, epoch int64) bool {
+	t.Helper()
+	s, err := en.superseded("default", "wf-1", run, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func checkDecisionsAreFencedByEpoch(t *testing.T, open dbtest.Open) {
 	a, b := podPair(t, open)
 	wf, err := a.en.StartWorkflow("default", "wf-1", "", TypeRef{Name: "W"}, "tq", nil)
@@ -392,7 +401,7 @@ func checkDecisionsAreFencedByEpoch(t *testing.T, open dbtest.Open) {
 	}
 	run := wf.Execution.RunId
 	claim, _, _ := a.en.getTask("default", "wf-1", run)
-	if claim.Owner != a.m.id || claim.Epoch != 1 || a.en.superseded("default", "wf-1", run, 1) {
+	if claim.Owner != a.m.id || claim.Epoch != 1 || stale(t, a.en, run, 1) {
 		t.Fatalf("a holds epoch 1: %+v", claim)
 	}
 
@@ -404,7 +413,7 @@ func checkDecisionsAreFencedByEpoch(t *testing.T, open dbtest.Open) {
 	if claim.Owner != b.m.id || claim.Epoch != 2 {
 		t.Fatalf("b took the decision at epoch 2: %+v", claim)
 	}
-	if !b.en.superseded("default", "wf-1", run, 1) || b.en.superseded("default", "wf-1", run, 2) {
+	if !stale(t, b.en, run, 1) || stale(t, b.en, run, 2) {
 		t.Fatal("epoch 1 is superseded and epoch 2 is not")
 	}
 	if wf, _ := deliveries(b); wf != 1 {
